@@ -15,7 +15,7 @@ struct TokenStatsWindowView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     TokenFilterPanel(controller: controller, availableModels: report.availableModels, compact: false)
                     TokenSummaryGrid(totals: report.totals, compact: false)
-                    DailyTrendChartCard(buckets: report.daily)
+                    DailyTrendChartCard(buckets: report.daily, granularity: report.trendGranularity)
                     ModelBreakdownCard(items: report.byModel, totalTokens: report.totals.totalTokens, compact: false)
                 }
                 .padding(16)
@@ -132,6 +132,78 @@ private struct TokenFilterPanel: View {
         return "all"
     }
 
+    private static let quickHourPresets = [1, 3, 5, 12, 24, 48]
+
+    private static let rangeHintFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "M/d HH:mm"
+        return f
+    }()
+
+    private func dateOnlyBinding(for keyPath: WritableKeyPath<TokenUsageFilter, Date>) -> Binding<Date> {
+        Binding(
+            get: { controller.tokenFilter[keyPath: keyPath] },
+            set: { newDate in
+                let cal = Calendar.current
+                let oldHour = cal.component(.hour, from: controller.tokenFilter[keyPath: keyPath])
+                var comps = cal.dateComponents([.year, .month, .day], from: newDate)
+                comps.hour = oldHour
+                comps.minute = 0
+                comps.second = 0
+                controller.tokenFilter[keyPath: keyPath] = cal.date(from: comps) ?? newDate
+            }
+        )
+    }
+
+    private func hourBinding(for keyPath: WritableKeyPath<TokenUsageFilter, Date>) -> Binding<Int> {
+        Binding(
+            get: { Calendar.current.component(.hour, from: controller.tokenFilter[keyPath: keyPath]) },
+            set: { newHour in
+                let cal = Calendar.current
+                var comps = cal.dateComponents([.year, .month, .day], from: controller.tokenFilter[keyPath: keyPath])
+                comps.hour = max(0, min(23, newHour))
+                comps.minute = 0
+                comps.second = 0
+                if let updated = cal.date(from: comps) {
+                    controller.tokenFilter[keyPath: keyPath] = updated
+                }
+            }
+        )
+    }
+
+    private var customRangeSummaryText: String {
+        let range = controller.tokenFilter.effectiveDateRange()
+        let inclusiveEnd = range.endExclusive.addingTimeInterval(-60)
+        let hours = max(1, Int(round(range.endExclusive.timeIntervalSince(range.start) / 3600.0)))
+        return "查询区间：\(Self.rangeHintFormatter.string(from: range.start)) ～ \(Self.rangeHintFormatter.string(from: inclusiveEnd))（共 \(hours) 小时）"
+    }
+
+    private var recentHoursSummaryText: String {
+        let now = Date()
+        let range = controller.tokenFilter.effectiveDateRange(now: now)
+        return "查询区间：\(Self.rangeHintFormatter.string(from: range.start)) ～ \(Self.rangeHintFormatter.string(from: now))"
+    }
+
+    private func hourDateRow(label: String, keyPath: WritableKeyPath<TokenUsageFilter, Date>) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.system(size: compact ? 11 : 12))
+                .foregroundStyle(.secondary)
+                .frame(width: 28, alignment: .leading)
+            DatePicker("", selection: dateOnlyBinding(for: keyPath), displayedComponents: .date)
+                .datePickerStyle(.field)
+                .labelsHidden()
+                .font(.system(size: compact ? 11 : 12))
+            Picker("", selection: hourBinding(for: keyPath)) {
+                ForEach(0..<24, id: \.self) { hour in
+                    Text(String(format: "%02d:00", hour)).tag(hour)
+                }
+            }
+            .labelsHidden()
+            .frame(width: compact ? 74 : 78)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 8 : 10) {
             // Time range + Source filter
@@ -149,24 +221,48 @@ private struct TokenFilterPanel: View {
                 }
             }
 
-            // Custom date range pickers
-            if controller.tokenFilter.preset == .custom {
-                HStack(spacing: 10) {
-                    DatePicker(
-                        "开始",
-                        selection: $controller.tokenFilter.customStartDate,
-                        displayedComponents: .date
-                    )
-                    .datePickerStyle(.field)
-                    .font(.system(size: compact ? 11 : 12))
+            // Quick recent hours controls
+            if controller.tokenFilter.preset == .recentHours {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        ForEach(Self.quickHourPresets, id: \.self) { h in
+                            modelPill(title: "\(h)h", isSelected: controller.tokenFilter.recentHours == h) {
+                                controller.tokenFilter.recentHours = h
+                            }
+                        }
+                        if !compact {
+                            Spacer()
+                            recentHoursStepper
+                        }
+                    }
+                    if compact {
+                        recentHoursStepper
+                    }
+                    Text(recentHoursSummaryText)
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 2)
+            }
 
-                    DatePicker(
-                        "结束",
-                        selection: $controller.tokenFilter.customEndDate,
-                        displayedComponents: .date
-                    )
-                    .datePickerStyle(.field)
-                    .font(.system(size: compact ? 11 : 12))
+            // Custom hour-level date range pickers
+            if controller.tokenFilter.preset == .custom {
+                VStack(alignment: .leading, spacing: 5) {
+                    if compact {
+                        VStack(alignment: .leading, spacing: 6) {
+                            hourDateRow(label: "开始", keyPath: \.customStartDate)
+                            hourDateRow(label: "结束", keyPath: \.customEndDate)
+                        }
+                    } else {
+                        HStack(spacing: 14) {
+                            hourDateRow(label: "开始", keyPath: \.customStartDate)
+                            hourDateRow(label: "结束", keyPath: \.customEndDate)
+                            Spacer()
+                        }
+                    }
+                    Text(customRangeSummaryText)
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
                 .padding(.top, 2)
             }
@@ -251,6 +347,38 @@ private struct TokenFilterPanel: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
+    }
+
+    private var recentHoursStepper: some View {
+        HStack(spacing: 5) {
+            Text("最近")
+                .font(.system(size: compact ? 10.5 : 11.5))
+                .foregroundStyle(.secondary)
+            TextField(
+                "",
+                value: Binding(
+                    get: { controller.tokenFilter.recentHours },
+                    set: { controller.tokenFilter.recentHours = max(1, min(168, $0)) }
+                ),
+                format: .number
+            )
+            .textFieldStyle(.roundedBorder)
+            .multilineTextAlignment(.center)
+            .font(.system(size: compact ? 10.5 : 11.5).monospacedDigit())
+            .frame(width: 44)
+            Stepper(
+                "",
+                value: Binding(
+                    get: { controller.tokenFilter.recentHours },
+                    set: { controller.tokenFilter.recentHours = max(1, min(168, $0)) }
+                ),
+                in: 1...168
+            )
+            .labelsHidden()
+            Text("小时")
+                .font(.system(size: compact ? 10.5 : 11.5))
+                .foregroundStyle(.secondary)
+        }
     }
 
     private var timePresetPicker: some View {
@@ -382,6 +510,7 @@ private struct TokenSummaryGrid: View {
 
 private struct DailyTrendChartCard: View {
     let buckets: [DailyTokenBucket]
+    let granularity: TrendGranularity
 
     private var maxTokens: Int {
         max(1, buckets.map { $0.totals.totalTokens }.max() ?? 1)
@@ -393,10 +522,35 @@ private struct DailyTrendChartCard: View {
         return f
     }()
 
+    private static let hourLabelFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:00"
+        return f
+    }()
+
+    private static let crossDayHourLabelFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "M/d HH"
+        return f
+    }()
+
+    private func label(for bucket: DailyTokenBucket, index: Int) -> String {
+        switch granularity {
+        case .daily:
+            return Self.dayLabelFormatter.string(from: bucket.date)
+        case .hourly:
+            let hour = Calendar.current.component(.hour, from: bucket.date)
+            if hour == 0 && index != 0 {
+                return Self.crossDayHourLabelFormatter.string(from: bucket.date)
+            }
+            return Self.hourLabelFormatter.string(from: bucket.date)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("每日消耗趋势")
+                Text(granularity == .hourly ? "每小时消耗趋势" : "每日消耗趋势")
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Text("峰值 \(TokenFormatter.formatCompact(maxTokens == 1 && buckets.allSatisfy { $0.totals.totalTokens == 0 } ? 0 : maxTokens))")
@@ -420,7 +574,7 @@ private struct DailyTrendChartCard: View {
                             RoundedRectangle(cornerRadius: 3, style: .continuous)
                                 .fill(bucket.totals.totalTokens > 0 ? Color.accentColor : Color.primary.opacity(0.06))
                                 .frame(height: max(bucket.totals.totalTokens > 0 ? 4 : 2, 104 * ratio))
-                            Text(showLabel ? Self.dayLabelFormatter.string(from: bucket.date) : " ")
+                            Text(showLabel ? label(for: bucket, index: idx) : " ")
                                 .font(.system(size: 9).monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)

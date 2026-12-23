@@ -21,11 +21,13 @@ public enum TokenUsageAggregator {
         }
 
         let (start, endExclusive) = filter.effectiveDateRange(now: now, calendar: calendar)
+        let spanSeconds = endExclusive.timeIntervalSince(start)
+        let granularity: TrendGranularity = spanSeconds <= (48 * 3600 + 60) ? .hourly : .daily
 
         var totals = TokenTotals.zero
         var bySource: [TokenSource: TokenTotals] = [:]
         var byModelMap: [String: ModelTokenBreakdown] = [:]
-        var dailyMap: [Date: TokenTotals] = [:]
+        var trendMap: [Date: TokenTotals] = [:]
 
         for event in events {
             guard event.timestamp >= start && event.timestamp < endExclusive else { continue }
@@ -45,8 +47,10 @@ public enum TokenUsageAggregator {
                 byModelMap[modelKey] = ModelTokenBreakdown(source: event.source, model: event.model, totals: t)
             }
 
-            let dayStart = calendar.startOfDay(for: event.timestamp)
-            dailyMap[dayStart, default: .zero].add(event)
+            let bucketDate = granularity == .hourly
+                ? TokenUsageFilter.truncateToHour(event.timestamp, calendar: calendar)
+                : calendar.startOfDay(for: event.timestamp)
+            trendMap[bucketDate, default: .zero].add(event)
         }
 
         let byModel = byModelMap.values.sorted { lhs, rhs in
@@ -59,26 +63,41 @@ public enum TokenUsageAggregator {
             return lhs.source.rawValue < rhs.source.rawValue
         }
 
-        let daySpan = calendar.dateComponents([.day], from: start, to: endExclusive).day ?? 1
         var daily: [DailyTokenBucket] = []
-        if daySpan <= 31 {
-            var cursor = start
-            while cursor < endExclusive {
+        if granularity == .hourly {
+            var cursor = TokenUsageFilter.truncateToHour(start, calendar: calendar)
+            var safetyCount = 0
+            while cursor < endExclusive && safetyCount < 60 {
                 daily.append(DailyTokenBucket(
-                    id: dayKey(for: cursor, calendar: calendar),
+                    id: hourKey(for: cursor, calendar: calendar),
                     date: cursor,
-                    totals: dailyMap[cursor] ?? .zero
+                    totals: trendMap[cursor] ?? .zero
                 ))
-                guard let next = calendar.date(byAdding: .day, value: 1, to: cursor), next > cursor else { break }
+                guard let next = calendar.date(byAdding: .hour, value: 1, to: cursor), next > cursor else { break }
                 cursor = next
+                safetyCount += 1
             }
         } else {
-            daily = dailyMap.keys.sorted().map { date in
-                DailyTokenBucket(
-                    id: dayKey(for: date, calendar: calendar),
-                    date: date,
-                    totals: dailyMap[date] ?? .zero
-                )
+            let daySpan = calendar.dateComponents([.day], from: start, to: endExclusive).day ?? 1
+            if daySpan <= 31 {
+                var cursor = calendar.startOfDay(for: start)
+                while cursor < endExclusive {
+                    daily.append(DailyTokenBucket(
+                        id: dayKey(for: cursor, calendar: calendar),
+                        date: cursor,
+                        totals: trendMap[cursor] ?? .zero
+                    ))
+                    guard let next = calendar.date(byAdding: .day, value: 1, to: cursor), next > cursor else { break }
+                    cursor = next
+                }
+            } else {
+                daily = trendMap.keys.sorted().map { date in
+                    DailyTokenBucket(
+                        id: dayKey(for: date, calendar: calendar),
+                        date: date,
+                        totals: trendMap[date] ?? .zero
+                    )
+                }
             }
         }
 
@@ -87,6 +106,7 @@ public enum TokenUsageAggregator {
             byModel: byModel,
             bySource: bySource,
             daily: daily,
+            trendGranularity: granularity,
             availableModels: availableModels,
             availableModelsBySource: availableModelsBySource
         )
@@ -131,5 +151,10 @@ public enum TokenUsageAggregator {
     private static func dayKey(for date: Date, calendar: Calendar) -> String {
         let c = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
+    private static func hourKey(for date: Date, calendar: Calendar) -> String {
+        let c = calendar.dateComponents([.year, .month, .day, .hour], from: date)
+        return String(format: "%04d-%02d-%02d %02d:00", c.year ?? 0, c.month ?? 0, c.day ?? 0, c.hour ?? 0)
     }
 }

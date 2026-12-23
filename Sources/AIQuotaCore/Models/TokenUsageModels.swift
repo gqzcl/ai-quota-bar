@@ -75,6 +75,7 @@ public struct TokenUsageEvent: Codable, Equatable, Sendable {
 
 public enum TokenTimeRangePreset: String, Codable, CaseIterable, Identifiable, Sendable {
     case today
+    case recentHours
     case last7Days
     case thisMonth
     case custom
@@ -84,6 +85,7 @@ public enum TokenTimeRangePreset: String, Codable, CaseIterable, Identifiable, S
     public var displayName: String {
         switch self {
         case .today: return "今日"
+        case .recentHours: return "近小时"
         case .last7Days: return "7 天"
         case .thisMonth: return "本月"
         case .custom: return "自定义"
@@ -91,8 +93,14 @@ public enum TokenTimeRangePreset: String, Codable, CaseIterable, Identifiable, S
     }
 }
 
+public enum TrendGranularity: String, Codable, Equatable, Sendable {
+    case hourly
+    case daily
+}
+
 public struct TokenUsageFilter: Equatable, Sendable {
     public var preset: TokenTimeRangePreset
+    public var recentHours: Int
     public var customStartDate: Date
     public var customEndDate: Date
     public var sources: Set<TokenSource>
@@ -101,6 +109,7 @@ public struct TokenUsageFilter: Equatable, Sendable {
 
     public init(
         preset: TokenTimeRangePreset = .today,
+        recentHours: Int = 5,
         customStartDate: Date? = nil,
         customEndDate: Date? = nil,
         sources: Set<TokenSource> = [],
@@ -110,13 +119,19 @@ public struct TokenUsageFilter: Equatable, Sendable {
         calendar: Calendar = .current
     ) {
         let todayStart = calendar.startOfDay(for: now)
-        let sevenDaysAgo = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
+        let currentHour = Self.truncateToHour(now, calendar: calendar)
         self.preset = preset
-        self.customStartDate = customStartDate ?? sevenDaysAgo
-        self.customEndDate = customEndDate ?? todayStart
+        self.recentHours = max(1, min(168, recentHours))
+        self.customStartDate = customStartDate ?? todayStart
+        self.customEndDate = customEndDate ?? currentHour
         self.sources = sources
         self.selectedModels = selectedModels
         self.customModelQuery = customModelQuery
+    }
+
+    public static func truncateToHour(_ date: Date, calendar: Calendar = .current) -> Date {
+        let comps = calendar.dateComponents([.year, .month, .day, .hour], from: date)
+        return calendar.date(from: comps) ?? date
     }
 
     public func effectiveDateRange(now: Date = Date(), calendar: Calendar = .current) -> (start: Date, endExclusive: Date) {
@@ -126,6 +141,10 @@ public struct TokenUsageFilter: Equatable, Sendable {
         switch preset {
         case .today:
             return (todayStart, tomorrowStart)
+        case .recentHours:
+            let clampedHours = max(1, min(168, recentHours))
+            let start = now.addingTimeInterval(-TimeInterval(clampedHours * 3600))
+            return (start, now.addingTimeInterval(1))
         case .last7Days:
             let start = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart.addingTimeInterval(-6 * 86400)
             return (start, tomorrowStart)
@@ -134,11 +153,11 @@ public struct TokenUsageFilter: Equatable, Sendable {
             let start = calendar.date(from: comps) ?? todayStart
             return (start, tomorrowStart)
         case .custom:
-            let d1 = calendar.startOfDay(for: customStartDate)
-            let d2 = calendar.startOfDay(for: customEndDate)
-            let start = min(d1, d2)
-            let endDay = max(d1, d2)
-            let endExclusive = calendar.date(byAdding: .day, value: 1, to: endDay) ?? endDay.addingTimeInterval(86400)
+            let h1 = Self.truncateToHour(customStartDate, calendar: calendar)
+            let h2 = Self.truncateToHour(customEndDate, calendar: calendar)
+            let start = min(h1, h2)
+            let endHour = max(h1, h2)
+            let endExclusive = calendar.date(byAdding: .hour, value: 1, to: endHour) ?? endHour.addingTimeInterval(3600)
             return (start, endExclusive)
         }
     }
@@ -257,6 +276,7 @@ public struct TokenUsageReport: Equatable, Sendable {
     public var byModel: [ModelTokenBreakdown]
     public var bySource: [TokenSource: TokenTotals]
     public var daily: [DailyTokenBucket]
+    public var trendGranularity: TrendGranularity
     public var availableModels: [String]
     public var availableModelsBySource: [TokenSource: [String]]
 
@@ -265,6 +285,7 @@ public struct TokenUsageReport: Equatable, Sendable {
         byModel: [ModelTokenBreakdown] = [],
         bySource: [TokenSource: TokenTotals] = [:],
         daily: [DailyTokenBucket] = [],
+        trendGranularity: TrendGranularity = .daily,
         availableModels: [String] = [],
         availableModelsBySource: [TokenSource: [String]] = [:]
     ) {
@@ -272,6 +293,7 @@ public struct TokenUsageReport: Equatable, Sendable {
         self.byModel = byModel
         self.bySource = bySource
         self.daily = daily
+        self.trendGranularity = trendGranularity
         self.availableModels = availableModels
         self.availableModelsBySource = availableModelsBySource
     }

@@ -152,19 +152,20 @@ struct TokenUsageTests {
         )
         #expect(monthReport.totals.totalTokens == 1150)
 
-        // Custom reversed date range (Dec 10..Nov 27 -> normalized to Nov 27..Dec 10)
+        // Custom reversed date range (Dec 10 23:00..Nov 27 00:00 -> normalized to Nov 27 00:00..Dec 10 23:59)
         let customFilter = TokenUsageFilter(
             preset: .custom,
-            customStartDate: makeDate(2026, 12, 10, 0, 0, calendar: cal),
+            customStartDate: makeDate(2026, 12, 10, 23, 0, calendar: cal),
             customEndDate: makeDate(2026, 11, 27, 0, 0, calendar: cal),
             now: now,
             calendar: cal
         )
         let customReport = TokenUsageAggregator.buildReport(events: events, filter: customFilter, now: now, calendar: cal)
         #expect(customReport.totals.totalTokens == 1800)
+        #expect(customReport.trendGranularity == .daily)
 
         // Custom model keyword filter (comma-separated, case-insensitive)
-        var kwFilter = TokenUsageFilter(preset: .custom, customStartDate: makeDate(2026, 11, 1, calendar: cal), customEndDate: makeDate(2026, 12, 31, calendar: cal), now: now, calendar: cal)
+        var kwFilter = TokenUsageFilter(preset: .custom, customStartDate: makeDate(2026, 11, 1, 0, 0, calendar: cal), customEndDate: makeDate(2026, 12, 31, 23, 0, calendar: cal), now: now, calendar: cal)
         kwFilter.customModelQuery = "NEON, ASTRA"
         let kwReport = TokenUsageAggregator.buildReport(events: events, filter: kwFilter, now: now, calendar: cal)
         #expect(kwReport.totals.totalTokens == 250 + 300 + 1200)
@@ -187,6 +188,77 @@ struct TokenUsageTests {
         #expect(agySummary.todayTokens == 0)
         #expect(agySummary.last7DaysTokens == 300)
         #expect(agySummary.thisMonthTokens == 900)
+    }
+
+    @Test("TokenUsageAggregator supports recentHours preset and hour-level custom ranges")
+    func aggregatorRecentHoursAndHourlyCustom() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let now = makeDate(2026, 12, 24, 10, 30, calendar: cal)
+
+        let events = [
+            // 10:30 (exactly now) -> 100
+            TokenUsageEvent(id: "h1", source: .codex, timestamp: makeDate(2026, 12, 24, 10, 30, calendar: cal), model: "gpt-6.3-astra", inputTokens: 80, outputTokens: 20),
+            // 06:00 (4.5h ago) -> 200
+            TokenUsageEvent(id: "h2", source: .codex, timestamp: makeDate(2026, 12, 24, 6, 0, calendar: cal), model: "gpt-6.3-astra", inputTokens: 150, outputTokens: 50),
+            // 05:29 (5h 1m ago) -> 400
+            TokenUsageEvent(id: "h3", source: .antigravity, timestamp: makeDate(2026, 12, 24, 5, 29, calendar: cal), model: "gemini-4-neon", inputTokens: 300, outputTokens: 100),
+            // 04:59 -> 800
+            TokenUsageEvent(id: "h4", source: .antigravity, timestamp: makeDate(2026, 12, 24, 4, 59, calendar: cal), model: "gemini-4-neon", inputTokens: 600, outputTokens: 200)
+        ]
+
+        // Recent 5 hours (05:30 .. 10:30] -> includes h1 + h2
+        let recent5 = TokenUsageAggregator.buildReport(
+            events: events,
+            filter: TokenUsageFilter(preset: .recentHours, recentHours: 5, now: now, calendar: cal),
+            now: now,
+            calendar: cal
+        )
+        #expect(recent5.totals.totalTokens == 300)
+        #expect(recent5.trendGranularity == .hourly)
+        #expect(recent5.daily.count == 6)
+
+        // Clamping recentHours (0 -> 1h, 500 -> 168h)
+        let clampedLow = TokenUsageFilter(preset: .recentHours, recentHours: 0, now: now, calendar: cal)
+        #expect(clampedLow.recentHours == 1)
+        let clampedHigh = TokenUsageFilter(preset: .recentHours, recentHours: 500, now: now, calendar: cal)
+        #expect(clampedHigh.recentHours == 168)
+        let clampedHighReport = TokenUsageAggregator.buildReport(events: events, filter: clampedHigh, now: now, calendar: cal)
+        #expect(clampedHighReport.trendGranularity == .daily)
+
+        // Custom hour-level range: 05:00 ~ 06:00 (covers [05:00, 07:00)) -> includes h2 + h3
+        let customHours = TokenUsageAggregator.buildReport(
+            events: events,
+            filter: TokenUsageFilter(
+                preset: .custom,
+                customStartDate: makeDate(2026, 12, 24, 5, 45, calendar: cal),
+                customEndDate: makeDate(2026, 12, 24, 6, 10, calendar: cal),
+                now: now,
+                calendar: cal
+            ),
+            now: now,
+            calendar: cal
+        )
+        #expect(customHours.totals.totalTokens == 600)
+        #expect(customHours.trendGranularity == .hourly)
+        #expect(customHours.daily.count == 2)
+
+        // Same-hour reversed range 06:00 ~ 06:00 -> covers [06:00, 07:00) -> h2 only
+        let singleHour = TokenUsageAggregator.buildReport(
+            events: events,
+            filter: TokenUsageFilter(
+                preset: .custom,
+                customStartDate: makeDate(2026, 12, 24, 6, 59, calendar: cal),
+                customEndDate: makeDate(2026, 12, 24, 6, 0, calendar: cal),
+                now: now,
+                calendar: cal
+            ),
+            now: now,
+            calendar: cal
+        )
+        #expect(singleHour.totals.totalTokens == 200)
+        #expect(singleHour.trendGranularity == .hourly)
+        #expect(singleHour.daily.count == 1)
     }
 
     // MARK: - Incremental Disk Cache Scanner
