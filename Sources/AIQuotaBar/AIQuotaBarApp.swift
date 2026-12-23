@@ -54,6 +54,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         manageItem.target = self
         menu.addItem(manageItem)
 
+        let tokenStatsItem = NSMenuItem(title: "Token 消耗统计…", action: #selector(menuOpenTokenStats), keyEquivalent: "t")
+        tokenStatsItem.target = self
+        menu.addItem(tokenStatsItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(title: "退出 AI Quota Bar", action: #selector(menuQuit), keyEquivalent: "q")
@@ -120,6 +124,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuOpenManager() {
         popover.performClose(nil)
         controller.openManagerWindow()
+    }
+
+    @objc private func menuOpenTokenStats() {
+        popover.performClose(nil)
+        controller.openTokenStatsWindow()
     }
 
     @objc private func menuQuit() {

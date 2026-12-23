@@ -1,0 +1,549 @@
+import SwiftUI
+import AIQuotaCore
+
+// MARK: - Standalone Token Stats Window
+
+struct TokenStatsWindowView: View {
+    @ObservedObject var controller: AppController
+
+    var body: some View {
+        let report = controller.tokenReport
+        VStack(spacing: 0) {
+            headerBar
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    TokenFilterPanel(controller: controller, availableModels: report.availableModels, compact: false)
+                    TokenSummaryGrid(totals: report.totals, compact: false)
+                    DailyTrendChartCard(buckets: report.daily)
+                    ModelBreakdownCard(items: report.byModel, totalTokens: report.totals.totalTokens, compact: false)
+                }
+                .padding(16)
+            }
+            Divider()
+            statusFooter
+        }
+        .frame(minWidth: 660, minHeight: 480)
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.14))
+                    .frame(width: 32, height: 32)
+                Image(systemName: "chart.bar.xaxis")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.tint)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("本地 Token 消耗统计")
+                    .font(.title3.bold())
+                Text("只读解析 Codex 与 Google Antigravity 本地日志 · 增量缓存 · 零侵入")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                Task { await controller.refreshTokenUsage() }
+            } label: {
+                if controller.isScanningTokens {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("扫描中…")
+                    }
+                } else {
+                    Label("重新扫描", systemImage: "arrow.clockwise")
+                }
+            }
+            .disabled(controller.isScanningTokens)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var statusFooter: some View {
+        HStack(spacing: 12) {
+            Text("Codex 日志：\(controller.codexLogFileCount) 个文件")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("·")
+                .foregroundStyle(.tertiary)
+            Text("Antigravity 日志：\(controller.antigravityLogFileCount) 个文件")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            if let last = controller.lastTokenScanDate {
+                Text("上次扫描：\(QuotaFormatter.formatRelativeTime(last))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+}
+
+// MARK: - Popover Compact Token Stats Tab
+
+struct PopoverTokenStatsView: View {
+    @ObservedObject var controller: AppController
+    let onOpenFullWindow: () -> Void
+
+    var body: some View {
+        let report = controller.tokenReport
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                TokenFilterPanel(controller: controller, availableModels: report.availableModels, compact: true)
+                TokenSummaryGrid(totals: report.totals, compact: true)
+                ModelBreakdownCard(items: report.byModel, totalTokens: report.totals.totalTokens, compact: true)
+
+                Button {
+                    onOpenFullWindow()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.right.square")
+                        Text("在新窗口打开完整统计与趋势图")
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(12)
+        }
+        .frame(maxHeight: 420)
+    }
+}
+
+// MARK: - Shared Filter Panel
+
+private struct TokenFilterPanel: View {
+    @ObservedObject var controller: AppController
+    let availableModels: [String]
+    let compact: Bool
+
+    private var selectedSourceTag: String {
+        if controller.tokenFilter.sources.count == 1, let only = controller.tokenFilter.sources.first {
+            return only.rawValue
+        }
+        return "all"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+            // Time range + Source filter
+            if compact {
+                VStack(alignment: .leading, spacing: 6) {
+                    timePresetPicker
+                    sourcePicker
+                }
+            } else {
+                HStack(spacing: 12) {
+                    timePresetPicker
+                    Spacer()
+                    sourcePicker
+                        .frame(maxWidth: 260)
+                }
+            }
+
+            // Custom date range pickers
+            if controller.tokenFilter.preset == .custom {
+                HStack(spacing: 10) {
+                    DatePicker(
+                        "开始",
+                        selection: $controller.tokenFilter.customStartDate,
+                        displayedComponents: .date
+                    )
+                    .datePickerStyle(.field)
+                    .font(.system(size: compact ? 11 : 12))
+
+                    DatePicker(
+                        "结束",
+                        selection: $controller.tokenFilter.customEndDate,
+                        displayedComponents: .date
+                    )
+                    .datePickerStyle(.field)
+                    .font(.system(size: compact ? 11 : 12))
+                }
+                .padding(.top, 2)
+            }
+
+            // Custom model keyword input
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField("自定义模型关键字（逗号分隔，如 neon, astra）", text: $controller.tokenFilter.customModelQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: compact ? 11 : 12))
+                if !controller.tokenFilter.customModelQuery.isEmpty {
+                    Button {
+                        controller.tokenFilter.customModelQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color(nsColor: .textBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+            )
+
+            // Multi-select model pills
+            if !availableModels.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(controller.tokenFilter.selectedModels.isEmpty
+                             ? "模型筛选（全部 \(availableModels.count) 个）"
+                             : "已选 \(controller.tokenFilter.selectedModels.count) 个模型")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if controller.tokenFilter.hasModelFilter || !controller.tokenFilter.sources.isEmpty {
+                            Button("重置筛选") {
+                                controller.tokenFilter.sources = []
+                                controller.tokenFilter.selectedModels = []
+                                controller.tokenFilter.customModelQuery = ""
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 10.5))
+                        }
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            modelPill(title: "全部模型", isSelected: controller.tokenFilter.selectedModels.isEmpty) {
+                                controller.tokenFilter.selectedModels.removeAll()
+                            }
+                            ForEach(availableModels, id: \.self) { model in
+                                let selected = controller.tokenFilter.selectedModels.contains(model)
+                                modelPill(title: model, isSelected: selected) {
+                                    if selected {
+                                        controller.tokenFilter.selectedModels.remove(model)
+                                    } else {
+                                        controller.tokenFilter.selectedModels.insert(model)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(compact ? 10 : 12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var timePresetPicker: some View {
+        Picker("时间范围", selection: $controller.tokenFilter.preset) {
+            ForEach(TokenTimeRangePreset.allCases) { preset in
+                Text(preset.displayName).tag(preset)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+    }
+
+    private var sourcePicker: some View {
+        Picker("来源", selection: Binding(
+            get: { selectedSourceTag },
+            set: { newTag in
+                if newTag == "all" {
+                    controller.tokenFilter.sources = []
+                } else if let source = TokenSource(rawValue: newTag) {
+                    controller.tokenFilter.sources = [source]
+                }
+            }
+        )) {
+            Text("全部来源").tag("all")
+            Text("Codex").tag(TokenSource.codex.rawValue)
+            Text("AGY").tag(TokenSource.antigravity.rawValue)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+    }
+
+    private func modelPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: compact ? 10 : 11, weight: isSelected ? .semibold : .regular))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule()
+                        .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.07))
+                )
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Summary Cards Grid
+
+private struct TokenSummaryGrid: View {
+    let totals: TokenTotals
+    let compact: Bool
+
+    var body: some View {
+        let columns = compact
+            ? [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+            : [
+                GridItem(.flexible(), spacing: 10),
+                GridItem(.flexible(), spacing: 10),
+                GridItem(.flexible(), spacing: 10),
+                GridItem(.flexible(), spacing: 10)
+            ]
+
+        LazyVGrid(columns: columns, spacing: compact ? 8 : 10) {
+            statBox(
+                title: "总消耗 Token",
+                value: TokenFormatter.formatCompact(totals.totalTokens),
+                detail: "\(TokenFormatter.formatExact(totals.totalTokens)) · \(totals.requestCount) 次请求",
+                accent: .accentColor
+            )
+            statBox(
+                title: "非缓存输入",
+                value: TokenFormatter.formatCompact(totals.inputTokens),
+                detail: totals.cacheWriteTokens > 0
+                    ? "含缓存写 \(TokenFormatter.formatCompact(totals.cacheWriteTokens))"
+                    : TokenFormatter.formatExact(totals.inputTokens),
+                accent: .blue
+            )
+            statBox(
+                title: "缓存读取",
+                value: TokenFormatter.formatCompact(totals.cacheReadTokens),
+                detail: "命中率 \(TokenFormatter.formatPercent(totals.cacheHitRate))",
+                accent: .teal
+            )
+            statBox(
+                title: "输出 Token",
+                value: TokenFormatter.formatCompact(totals.outputTokens),
+                detail: totals.reasoningTokens > 0
+                    ? "含推理 \(TokenFormatter.formatCompact(totals.reasoningTokens))"
+                    : TokenFormatter.formatExact(totals.outputTokens),
+                accent: .orange
+            )
+        }
+    }
+
+    private func statBox(title: String, value: String, detail: String, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 6, height: 6)
+                Text(title)
+                    .font(.system(size: compact ? 10 : 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            Text(value)
+                .font(.system(size: compact ? 18 : 22, weight: .bold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Text(detail)
+                .font(.system(size: compact ? 9.5 : 10.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(compact ? 9 : 12)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Daily Trend Bar Chart
+
+private struct DailyTrendChartCard: View {
+    let buckets: [DailyTokenBucket]
+
+    private var maxTokens: Int {
+        max(1, buckets.map { $0.totals.totalTokens }.max() ?? 1)
+    }
+
+    private static let dayLabelFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "M/d"
+        return f
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("每日消耗趋势")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text("峰值 \(TokenFormatter.formatCompact(maxTokens == 1 && buckets.allSatisfy { $0.totals.totalTokens == 0 } ? 0 : maxTokens))")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            if buckets.isEmpty || buckets.allSatisfy({ $0.totals.totalTokens == 0 }) {
+                Text("所选范围内暂无 Token 消耗记录")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+            } else {
+                HStack(alignment: .bottom, spacing: buckets.count > 20 ? 3 : 6) {
+                    ForEach(Array(buckets.enumerated()), id: \.element.id) { idx, bucket in
+                        let ratio = CGFloat(bucket.totals.totalTokens) / CGFloat(maxTokens)
+                        let showLabel = shouldShowLabel(index: idx, total: buckets.count)
+                        VStack(spacing: 4) {
+                            Spacer(minLength: 0)
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(bucket.totals.totalTokens > 0 ? Color.accentColor : Color.primary.opacity(0.06))
+                                .frame(height: max(bucket.totals.totalTokens > 0 ? 4 : 2, 104 * ratio))
+                            Text(showLabel ? Self.dayLabelFormatter.string(from: bucket.date) : " ")
+                                .font(.system(size: 9).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .help("\(bucket.id)\n总计: \(TokenFormatter.formatExact(bucket.totals.totalTokens)) (\(bucket.totals.requestCount) 次)\n输入: \(TokenFormatter.formatExact(bucket.totals.inputTokens)) · 缓存读: \(TokenFormatter.formatExact(bucket.totals.cacheReadTokens)) · 输出: \(TokenFormatter.formatExact(bucket.totals.outputTokens))")
+                    }
+                }
+                .frame(height: 126)
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func shouldShowLabel(index: Int, total: Int) -> Bool {
+        if total <= 10 { return true }
+        if index == 0 || index == total - 1 { return true }
+        let stride = max(2, total / 7)
+        return index % stride == 0
+    }
+}
+
+// MARK: - Model Breakdown Table
+
+private struct ModelBreakdownCard: View {
+    let items: [ModelTokenBreakdown]
+    let totalTokens: Int
+    let compact: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("按模型明细")
+                    .font(.system(size: compact ? 12 : 13, weight: .semibold))
+                Spacer()
+                Text("\(items.count) 个模型")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            if items.isEmpty {
+                Text("没有符合当前筛选条件的 Token 记录")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, compact ? 16 : 24)
+            } else {
+                VStack(spacing: compact ? 8 : 10) {
+                    ForEach(items) { item in
+                        modelRow(item)
+                    }
+                }
+            }
+        }
+        .padding(compact ? 10 : 14)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func modelRow(_ item: ModelTokenBreakdown) -> some View {
+        let share = totalTokens > 0 ? Double(item.totals.totalTokens) / Double(totalTokens) : 0
+        let tint: Color = item.source == .codex ? .teal : .mint
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(item.source.shortName)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(tint.opacity(0.16))
+                    .foregroundStyle(tint)
+                    .clipShape(Capsule())
+
+                Text(item.model)
+                    .font(.system(size: compact ? 11 : 12, weight: .medium))
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Text(TokenFormatter.formatCompact(item.totals.totalTokens))
+                    .font(.system(size: compact ? 11 : 12, weight: .semibold).monospacedDigit())
+                Text("(\(TokenFormatter.formatPercent(share)))")
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.07))
+                    Capsule()
+                        .fill(tint)
+                        .frame(width: max(3, geo.size.width * CGFloat(max(0, min(1, share)))))
+                }
+            }
+            .frame(height: 5)
+
+            HStack(spacing: 8) {
+                Text("入 \(TokenFormatter.formatCompact(item.totals.inputTokens))")
+                Text("缓 \(TokenFormatter.formatCompact(item.totals.cacheReadTokens))")
+                Text("出 \(TokenFormatter.formatCompact(item.totals.outputTokens))")
+                if item.totals.reasoningTokens > 0 {
+                    Text("推理 \(TokenFormatter.formatCompact(item.totals.reasoningTokens))")
+                }
+                Spacer()
+                Text("\(item.totals.requestCount) 次请求")
+            }
+            .font(.system(size: 10).monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+    }
+}

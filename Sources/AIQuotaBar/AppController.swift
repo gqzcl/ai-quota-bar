@@ -4,12 +4,24 @@ import AIQuotaCore
 
 @MainActor
 final class AppController: ObservableObject {
+    enum PopoverTab: String, CaseIterable {
+        case quota = "额度"
+        case tokens = "Token"
+    }
+
     @Published var accounts: [AccountConfig] = []
     @Published var snapshots: [UUID: QuotaSnapshot] = [:]
     @Published var settings: AppSettings = AppSettings()
+    @Published var selectedPopoverTab: PopoverTab = .quota
     @Published var isRefreshingAll: Bool = false
     @Published var refreshingAccountIds: Set<UUID> = []
     @Published var lastRefreshDate: Date?
+    @Published var tokenEvents: [TokenUsageEvent] = []
+    @Published var tokenFilter: TokenUsageFilter = TokenUsageFilter()
+    @Published var isScanningTokens: Bool = false
+    @Published var lastTokenScanDate: Date?
+    @Published var codexLogFileCount: Int = 0
+    @Published var antigravityLogFileCount: Int = 0
 
     let storage: AIQuotaCore.AppStorage
     let quotaService: QuotaService
@@ -19,6 +31,7 @@ final class AppController: ObservableObject {
     private var pendingChromeProviders: Set<ProviderType> = []
     private var refreshTimer: Timer?
     private var managerWindow: NSWindow?
+    private var tokenStatsWindow: NSWindow?
     private var webLoginWindows: [UUID: NSWindow] = [:]
 
     init(storage: AIQuotaCore.AppStorage = AIQuotaCore.AppStorage(), quotaService: QuotaService = QuotaService()) {
@@ -59,6 +72,9 @@ final class AppController: ObservableObject {
             syncServer = server
         }
         scheduleTimer()
+        Task {
+            await refreshTokenUsage()
+        }
         Task {
             await refreshAll()
         }
@@ -137,10 +153,43 @@ final class AppController: ObservableObject {
         }
     }
 
+    var tokenReport: TokenUsageReport {
+        TokenUsageAggregator.buildReport(events: tokenEvents, filter: tokenFilter)
+    }
+
+    func quickTokenSummary(for provider: ProviderType) -> ProviderQuickTokenSummary? {
+        let source: TokenSource?
+        switch provider {
+        case .chatgptCodex: source = .codex
+        case .antigravity: source = .antigravity
+        default: source = nil
+        }
+        guard let source = source else { return nil }
+        return TokenUsageAggregator.quickSummary(events: tokenEvents, source: source)
+    }
+
+    func refreshTokenUsage() async {
+        guard !isScanningTokens else { return }
+        isScanningTokens = true
+        defer { isScanningTokens = false }
+
+        let cacheURL = storage.tokenCacheURL
+        let result = await Task.detached(priority: .utility) {
+            LocalTokenUsageScanner.scan(cacheURL: cacheURL)
+        }.value
+
+        tokenEvents = result.events
+        codexLogFileCount = result.codexFileCount
+        antigravityLogFileCount = result.antigravityFileCount
+        lastTokenScanDate = result.scannedAt
+    }
+
     func refreshAll() async {
         guard !isRefreshingAll else { return }
         isRefreshingAll = true
         defer { isRefreshingAll = false }
+
+        Task { await self.refreshTokenUsage() }
 
         let enabled = accounts.filter(\.isEnabled)
         refreshingAccountIds = Set(enabled.map(\.id))
@@ -425,6 +474,42 @@ final class AppController: ObservableObject {
         managerWindow = window
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func openTokenStatsWindow(initialSource: TokenSource? = nil) {
+        if let source = initialSource {
+            tokenFilter.sources = [source]
+        }
+
+        if let existing = tokenStatsWindow {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            if tokenEvents.isEmpty {
+                Task { await refreshTokenUsage() }
+            }
+            return
+        }
+
+        let view = TokenStatsWindowView(controller: self)
+        let hosting = NSHostingController(rootView: view)
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "AI Quota Bar · Token 消耗统计"
+        window.setContentSize(NSSize(width: 780, height: 580))
+        window.minSize = NSSize(width: 660, height: 480)
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.delegate = WindowCloseBridge.shared
+        WindowCloseBridge.shared.register(window) { [weak self] in
+            self?.tokenStatsWindow = nil
+        }
+
+        tokenStatsWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        if tokenEvents.isEmpty {
+            Task { await refreshTokenUsage() }
+        }
     }
 
     func openWebLoginWindow(for account: AccountConfig) {

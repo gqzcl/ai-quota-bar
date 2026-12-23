@@ -58,6 +58,7 @@ open "dist/AI Quota Bar.app"
 
 ## 提示
 
-- 左键点击顶部菜单栏仪表盘图标展开额度卡片，右键可快捷刷新、打开设置或退出。
+- **本地 Token 消耗统计（只读、零侵入）**：自动增量扫描 Codex（`~/.codex/sessions/**/*.jsonl`）与 Google Antigravity（`~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript_full.jsonl`）本地日志，在额度卡片底部展示「今日 / 7 天 / 本月」摘要，并在弹窗「Token」标签页与独立统计窗口中支持 **自定义时间范围**、**多选模型 / 自定义模型关键字筛选** 与每日消耗趋势图。
+- 左键点击顶部菜单栏仪表盘图标展开额度卡片，右键可快捷刷新、打开 Token 统计窗口、打开设置或退出。
 - 在「管理订阅与设置」窗口中，可将某个核心账号「固定到菜单栏」以实时显示数字，并自定义自动刷新间隔（1~60 分钟）。
 - 首次启动会自动扫描 `~/.codex/auth.json` 和 `~/.gemini/oauth_creds.json`；后续也可随时点击「扫描本地 CLI」一键导入。

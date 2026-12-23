@@ -5,6 +5,8 @@ struct QuotaCardView: View {
     let account: AccountConfig
     let snapshot: QuotaSnapshot?
     let isRefreshing: Bool
+    var tokenSummary: ProviderQuickTokenSummary? = nil
+    var onOpenTokenStats: (() -> Void)? = nil
     let onRefresh: () -> Void
     let onWebLogin: () -> Void
     let onOpenInChrome: () -> Void
@@ -41,6 +43,10 @@ struct QuotaCardView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 4)
+            }
+
+            if let summary = tokenSummary {
+                tokenSummaryFooter(summary)
             }
         }
         .padding(12)
@@ -296,6 +302,38 @@ struct QuotaCardView: View {
         if remaining > 50 { return .green }
         if remaining >= 20 { return .orange }
         return .red
+    }
+
+    private func tokenSummaryFooter(_ summary: ProviderQuickTokenSummary) -> some View {
+        VStack(spacing: 6) {
+            Divider()
+            HStack(spacing: 6) {
+                Image(systemName: "chart.bar.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                Text("Tokens")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("今日 \(TokenFormatter.formatCompact(summary.todayTokens)) · 7天 \(TokenFormatter.formatCompact(summary.last7DaysTokens)) · 本月 \(TokenFormatter.formatCompact(summary.thisMonthTokens))")
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if let onOpenTokenStats = onOpenTokenStats {
+                    Button {
+                        onOpenTokenStats()
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text("详情")
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .font(.system(size: 10, weight: .medium))
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+        }
     }
 
     private var accentColor: Color {

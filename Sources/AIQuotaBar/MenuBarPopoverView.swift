@@ -46,6 +46,15 @@ struct MenuBarPopoverView: View {
 
                 Button {
                     closePopover()
+                    controller.openTokenStatsWindow()
+                } label: {
+                    Image(systemName: "chart.bar.xaxis")
+                }
+                .buttonStyle(.borderless)
+                .help("打开 Token 消耗统计窗口")
+
+                Button {
+                    closePopover()
                     controller.openManagerWindow(openAddSheetImmediately: true)
                 } label: {
                     Image(systemName: "plus.circle.fill")
@@ -67,16 +76,47 @@ struct MenuBarPopoverView: View {
 
             Divider()
 
-            if enabledAccounts.isEmpty {
+            Picker("", selection: $controller.selectedPopoverTab) {
+                ForEach(AppController.PopoverTab.allCases, id: \.self) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            if controller.selectedPopoverTab == .tokens {
+                PopoverTokenStatsView(controller: controller) {
+                    closePopover()
+                    controller.openTokenStatsWindow()
+                }
+            } else if enabledAccounts.isEmpty {
                 emptyState
             } else {
                 ScrollView {
                     LazyVStack(spacing: 10) {
                         ForEach(enabledAccounts) { account in
+                            let targetSource: TokenSource? = {
+                                switch account.provider {
+                                case .chatgptCodex: return .codex
+                                case .antigravity: return .antigravity
+                                default: return nil
+                                }
+                            }()
                             QuotaCardView(
                                 account: account,
                                 snapshot: controller.snapshots[account.id],
                                 isRefreshing: controller.refreshingAccountIds.contains(account.id),
+                                tokenSummary: controller.quickTokenSummary(for: account.provider),
+                                onOpenTokenStats: targetSource.map { source in
+                                    {
+                                        closePopover()
+                                        controller.openTokenStatsWindow(initialSource: source)
+                                    }
+                                },
                                 onRefresh: {
                                     Task { await controller.refreshAccount(account) }
                                 },
