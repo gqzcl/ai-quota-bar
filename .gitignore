@@ -1,0 +1,15 @@
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Build output
+dist/
+
+# macOS
+.DS_Store
+*.xcuserstate
+*.swp
+
+# Local secrets & env
+.env
+secrets.json

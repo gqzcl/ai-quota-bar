@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Chrome extension
+        run: |
+          for f in chrome-extension/*.js; do
+            node --check "$f"
+          done
+          python3 -m json.tool chrome-extension/manifest.json > /dev/null
+
+      - name: Run Swift tests
+        run: swift test
+
+      - name: Build and package release archives
+        env:
+          APP_VERSION: "${{ github.ref_name }}"
+          PACKAGE_ZIP: "1"
+        run: bash scripts/build_app.sh
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/*.zip \
+            --title "AI Quota Bar ${GITHUB_REF_NAME}" \
+            --generate-notes

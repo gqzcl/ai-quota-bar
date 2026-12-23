@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "AI Quota Bar Sync",
+  "version": "0.1.0",
+  "description": "无需手动打开额度页，后台自动将 Chrome 中已登录的 Gemini / ChatGPT 网页额度同步到 macOS 菜单栏应用 AI Quota Bar（仅本机 127.0.0.1:48921）。",
+  "permissions": ["alarms", "tabs"],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "https://chatgpt.com/*",
+    "http://127.0.0.1:48921/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "AI Quota Bar Sync"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/usage*"],
+      "js": ["gemini_interceptor.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://gemini.google.com/usage*"],
+      "js": ["gemini_content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://gemini.google.com/app*"],
+      "js": ["gemini_chat_watcher.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://chatgpt.com/*"],
+      "js": ["chatgpt_content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

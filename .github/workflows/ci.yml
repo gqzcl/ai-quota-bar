@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Chrome extension
+        run: |
+          for f in chrome-extension/*.js; do
+            node --check "$f"
+          done
+          python3 -m json.tool chrome-extension/manifest.json > /dev/null
+
+      - name: Run Swift tests
+        run: swift test
+
+      - name: Build and package macOS app
+        env:
+          PACKAGE_ZIP: "1"
+        run: bash scripts/build_app.sh
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-quota-bar-macos
+          path: dist/*.zip
