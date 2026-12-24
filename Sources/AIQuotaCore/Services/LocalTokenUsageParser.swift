@@ -130,7 +130,13 @@ public enum LocalTokenUsageParser {
             )
         }
 
-        func toEvent(id: String, timestamp: Date, model: String) -> TokenUsageEvent {
+        func toEvent(
+            id: String,
+            timestamp: Date,
+            model: String,
+            durationMs: Int? = nil,
+            ttftMs: Int? = nil
+        ) -> TokenUsageEvent {
             let cacheRead = max(0, cached)
             let cacheWriteClamped = max(0, cacheWrite)
             // Codex's input_tokens includes cached_input_tokens and cache_write_input_tokens
@@ -145,23 +151,104 @@ public enum LocalTokenUsageParser {
                 cacheReadTokens: cacheRead,
                 cacheWriteTokens: cacheWriteClamped,
                 outputTokens: max(0, output),
-                reasoningTokens: max(0, reasoning)
+                reasoningTokens: max(0, reasoning),
+                durationMs: durationMs,
+                ttftMs: ttftMs
             )
         }
     }
 
+    private static let codexAnswerPayloadTypes: Set<String> = [
+        "reasoning",
+        "magpie_reasoning",
+        "function_call",
+        "custom_tool_call",
+        "web_search_call",
+        "local_shell_call",
+        "tool_search_call",
+        "image_generation_call"
+    ]
+
     public static func parseCodexRollout(data: Data, fallbackSessionId: String) -> [TokenUsageEvent] {
         guard !data.isEmpty else { return [] }
         let dateParsers = DateParsers()
+        let maxReasonableDurationMs = 7_200_000 // 2 hours
 
         var events: [TokenUsageEvent] = []
         var sessionId = fallbackSessionId
         var currentModel = "codex"
+        var currentTurnId = ""
         var seenResponseIds = Set<String>()
         var lastRecordUsage: RawCodexUsage?
         var lastRecordThreadTotal: RawCodexUsage?
         var prevTotal: RawCodexUsage?
         var fallbackCounter = 0
+
+        // Two-tier timing anchors (adapted from yetone/magpie internal/sessions/calls.go)
+        var lastIn: Date?
+        var answering = false
+        var askedAt: Date?
+        var askedTurn = ""
+        var answered: Date?
+        var lastCallTime: Date?
+        var turnEventIndices: [String: [Int]] = [:]
+        var turnCompleteTiming: [String: (durationMs: Int, ttftMs: Int?)] = [:]
+
+        func appendEvent(usage: RawCodexUsage, id: String, timestamp: Date, model: String, turnId: String) {
+            var asked = lastIn
+            var end = timestamp
+            if answering && askedTurn == turnId {
+                if let savedAsked = askedAt {
+                    asked = savedAsked
+                }
+                // Tool output arrived before the usage record; end at the model's answer item so tool runtime is excluded
+                if let li = lastIn, let ans = answered, li > ans, ans <= timestamp {
+                    end = ans
+                }
+            }
+            if let a = asked, a > timestamp {
+                asked = nil
+            }
+            if let prevCall = lastCallTime {
+                if let a = asked {
+                    if prevCall > a { asked = prevCall }
+                } else {
+                    asked = prevCall
+                }
+            }
+            answering = false
+
+            var durationMs: Int?
+            if let a = asked, end > a {
+                let diffMs = Int((end.timeIntervalSince(a) * 1000.0).rounded())
+                if (1...maxReasonableDurationMs).contains(diffMs) {
+                    durationMs = diffMs
+                }
+            }
+
+            let idx = events.count
+            events.append(usage.toEvent(
+                id: id,
+                timestamp: timestamp,
+                model: model,
+                durationMs: durationMs,
+                ttftMs: nil
+            ))
+
+            if let prevCall = lastCallTime {
+                if timestamp > prevCall { lastCallTime = timestamp }
+            } else {
+                lastCallTime = timestamp
+            }
+
+            if !turnId.isEmpty {
+                turnEventIndices[turnId, default: []].append(idx)
+                if turnEventIndices[turnId]?.count == 1, let exact = turnCompleteTiming[turnId] {
+                    events[idx].durationMs = exact.durationMs
+                    events[idx].ttftMs = exact.ttftMs
+                }
+            }
+        }
 
         for line in data.split(separator: newlineByte) {
             guard !line.isEmpty else { continue }
@@ -172,6 +259,41 @@ public enum LocalTokenUsageParser {
 
             let payload = obj["payload"] as? [String: Any]
             let payloadType = payload?["type"] as? String
+            let lineTimestamp = dateParsers.parse(obj["timestamp"] as? String)
+
+            // Track model answer items (start/end of model response window)
+            if topType == "response_item", let pt = payloadType {
+                let isAnswerItem = codexAnswerPayloadTypes.contains(pt)
+                    || (pt == "message" && (payload?["role"] as? String) == "assistant")
+                if isAnswerItem {
+                    if !answering {
+                        answering = true
+                        askedAt = lastIn
+                        askedTurn = currentTurnId
+                    }
+                    if let ts = lineTimestamp {
+                        answered = ts
+                    }
+                    continue
+                }
+
+                let isInputItem = pt == "function_call_output"
+                    || pt == "custom_tool_call_output"
+                    || (pt == "message" && (payload?["role"] as? String) == "user")
+                if isInputItem {
+                    if let ts = lineTimestamp {
+                        lastIn = ts
+                    }
+                    continue
+                }
+            }
+
+            if topType == "event_msg", payloadType == "user_message" {
+                if let ts = lineTimestamp {
+                    lastIn = ts
+                }
+                continue
+            }
 
             // Track session id
             if topType == "session_meta", let id = nonEmptyString(payload?["id"]) {
@@ -179,10 +301,40 @@ public enum LocalTokenUsageParser {
                 continue
             }
 
-            // Track active model
+            // Track active model & turn id
             if topType == "turn_context" {
                 if let model = nonEmptyString(payload?["model"]) {
                     currentModel = model
+                }
+                if let tid = nonEmptyString(payload?["turn_id"]) {
+                    currentTurnId = tid
+                }
+                continue
+            }
+
+            if topType == "event_msg", payloadType == "task_started" {
+                if let tid = nonEmptyString(payload?["turn_id"]) {
+                    currentTurnId = tid
+                }
+                if let ts = lineTimestamp {
+                    lastIn = ts
+                }
+                answering = false
+                continue
+            }
+
+            if topType == "event_msg", payloadType == "task_complete", let payload = payload {
+                let tid = nonEmptyString(payload["turn_id"]) ?? currentTurnId
+                if !tid.isEmpty,
+                   let dur = parseInt(payload["duration_ms"]),
+                   (1...maxReasonableDurationMs).contains(dur) {
+                    let ttftRaw = parseInt(payload["time_to_first_token_ms"])
+                    let ttft = ttftRaw.flatMap { $0 >= 0 ? $0 : nil }
+                    turnCompleteTiming[tid] = (durationMs: dur, ttftMs: ttft)
+                    if let indices = turnEventIndices[tid], indices.count == 1 {
+                        events[indices[0]].durationMs = dur
+                        events[indices[0]].ttftMs = ttft
+                    }
                 }
                 continue
             }
@@ -200,7 +352,9 @@ public enum LocalTokenUsageParser {
                 if let model = nonEmptyString(payload["model"]) {
                     currentModel = model
                 }
-                guard let timestamp = dateParsers.parse(obj["timestamp"] as? String),
+                let turnId = nonEmptyString(payload["turn_id"]) ?? currentTurnId
+                if !turnId.isEmpty { currentTurnId = turnId }
+                guard let timestamp = lineTimestamp,
                       let usage = parseCodexUsage(payload["usage"]) else {
                     continue
                 }
@@ -229,12 +383,13 @@ public enum LocalTokenUsageParser {
                     fallbackCounter += 1
                     eventId = "codex:\(recordSession):rec:\(fallbackCounter)"
                 }
-                events.append(usage.toEvent(id: eventId, timestamp: timestamp, model: currentModel))
+                appendEvent(usage: usage, id: eventId, timestamp: timestamp, model: currentModel, turnId: turnId)
                 continue
             }
 
             // 2. Explicit compaction record
             if (topType == "compacted" || payloadType == "compacted"), let payload = payload {
+                answering = false
                 if let compactionId = nonEmptyString(payload["compaction_response_id"]),
                    let latest = payload["latest_token_usage_record"] as? [String: Any],
                    let usage = parseCodexUsage(latest["usage"]),
@@ -243,13 +398,16 @@ public enum LocalTokenUsageParser {
                     let dedupKey = "\(recordSession)\0\(compactionId)"
                     if !seenResponseIds.contains(dedupKey) {
                         seenResponseIds.insert(dedupKey)
-                        if let timestamp = dateParsers.parse(obj["timestamp"] as? String) {
+                        if let timestamp = lineTimestamp {
                             let model = nonEmptyString(latest["model"]) ?? currentModel
-                            events.append(usage.toEvent(
+                            let turnId = nonEmptyString(latest["turn_id"]) ?? currentTurnId
+                            appendEvent(
+                                usage: usage,
                                 id: "codex:\(recordSession):\(compactionId)",
                                 timestamp: timestamp,
-                                model: model
-                            ))
+                                model: model,
+                                turnId: turnId
+                            )
                         }
                     }
                 }
@@ -301,16 +459,18 @@ public enum LocalTokenUsageParser {
                 }
 
                 guard let usage = resolvedUsage,
-                      let timestamp = dateParsers.parse(obj["timestamp"] as? String) else {
+                      let timestamp = lineTimestamp else {
                     continue
                 }
 
                 fallbackCounter += 1
-                events.append(usage.toEvent(
+                appendEvent(
+                    usage: usage,
                     id: "codex:\(sessionId):tc:\(fallbackCounter)",
                     timestamp: timestamp,
-                    model: currentModel
-                ))
+                    model: currentModel,
+                    turnId: currentTurnId
+                )
             }
         }
 

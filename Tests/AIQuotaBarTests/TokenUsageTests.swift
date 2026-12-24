@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import AIQuotaCore
 
@@ -424,6 +425,76 @@ struct TokenUsageTests {
         #expect(abs(customReport.elapsedSeconds - 7200) < 1)
         #expect(abs(customReport.tokensPerHour - 2000) < 0.01)
         #expect(abs((customReport.totals.outputTokensPerSecond ?? 0) - 200) < 0.01)
+    }
+
+    @Test("AntigravityTimingReader opens closed WAL database without SQLITE_CANTOPEN")
+    func agyTimingReaderOpensClosedWALDatabase() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("ai-quota-wal-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let dbPath = tmpDir.appendingPathComponent("conv.db").path
+
+        var pb: [UInt8] = []
+        pb.append(contentsOf: encodeTimestampField(fieldNumber: 1, seconds: 1_800_000_000, nanos: 0))
+        pb.append(contentsOf: encodeTimestampField(fieldNumber: 6, seconds: 1_800_000_001, nanos: 250_000_000))
+        pb.append(contentsOf: encodeTimestampField(fieldNumber: 7, seconds: 1_800_000_005, nanos: 0))
+
+        var db: OpaquePointer?
+        #expect(sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+        #expect(sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);", nil, nil, nil) == SQLITE_OK)
+
+        var stmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(db, "INSERT INTO steps (idx, metadata) VALUES (7, ?)", -1, &stmt, nil) == SQLITE_OK)
+        pb.withUnsafeBytes { raw in
+            _ = sqlite3_bind_blob(stmt, 1, raw.baseAddress, Int32(pb.count), nil)
+        }
+        #expect(sqlite3_step(stmt) == SQLITE_DONE)
+        sqlite3_finalize(stmt)
+        sqlite3_close(db)
+
+        // After clean close, -wal/-shm are gone while the DB header remains marked WAL
+        let timings = AntigravityTimingReader.readStepTimings(dbPath: dbPath)
+        #expect(timings[7]?.durationMs == 5000)
+        #expect(timings[7]?.ttftMs == 1250)
+    }
+
+    @Test("Codex two-tier timing uses task_complete for single-step turns and excludes tool runtime on multi-step turns")
+    func codexTwoTierTimingSingleAndMultiStep() {
+        let jsonl = """
+        {"timestamp":"2026-12-24T10:00:00.000Z","type":"session_meta","payload":{"id":"sess-t"}}
+        {"timestamp":"2026-12-24T10:00:00.000Z","type":"turn_context","payload":{"turn_id":"turn-1","model":"gpt-6.3-astra"}}
+        {"timestamp":"2026-12-24T10:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
+        {"timestamp":"2026-12-24T10:00:06.000Z","type":"token_usage_record","payload":{"session_id":"sess-t","turn_id":"turn-1","response_id":"r-single","model":"gpt-6.3-astra","usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":200}}}
+        {"timestamp":"2026-12-24T10:00:06.100Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","duration_ms":4200,"time_to_first_token_ms":1100}}
+        {"timestamp":"2026-12-24T10:01:00.000Z","type":"turn_context","payload":{"turn_id":"turn-2","model":"gpt-6.3-astra"}}
+        {"timestamp":"2026-12-24T10:01:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}
+        {"timestamp":"2026-12-24T10:01:03.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"c1"}}
+        {"timestamp":"2026-12-24T10:01:08.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}
+        {"timestamp":"2026-12-24T10:01:09.000Z","type":"token_usage_record","payload":{"session_id":"sess-t","turn_id":"turn-2","response_id":"r-step1","model":"gpt-6.3-astra","usage":{"input_tokens":600,"cached_input_tokens":0,"output_tokens":100}}}
+        {"timestamp":"2026-12-24T10:01:12.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":"done"}}
+        {"timestamp":"2026-12-24T10:01:13.000Z","type":"token_usage_record","payload":{"session_id":"sess-t","turn_id":"turn-2","response_id":"r-step2","model":"gpt-6.3-astra","usage":{"input_tokens":700,"cached_input_tokens":0,"output_tokens":150}}}
+        {"timestamp":"2026-12-24T10:01:13.100Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2","duration_ms":13100,"time_to_first_token_ms":900}}
+        """.data(using: .utf8)!
+
+        let events = LocalTokenUsageParser.parseCodexRollout(data: jsonl, fallbackSessionId: "fb")
+        #expect(events.count == 3)
+
+        // Single-step turn uses exact task_complete duration_ms and time_to_first_token_ms
+        #expect(events[0].id == "codex:sess-t:r-single")
+        #expect(events[0].durationMs == 4200)
+        #expect(events[0].ttftMs == 1100)
+
+        // Multi-step turn step 1 ends at function_call (10:01:03), excluding tool execution (03..08) and late record (09)
+        #expect(events[1].id == "codex:sess-t:r-step1")
+        #expect(events[1].durationMs == 3000)
+        #expect(events[1].ttftMs == nil)
+
+        // Multi-step turn step 2 starts after previous call (10:01:09) and ends at its record (10:01:13) -> 4000ms
+        #expect(events[2].id == "codex:sess-t:r-step2")
+        #expect(events[2].durationMs == 4000)
+        #expect(events[2].ttftMs == nil)
     }
 
     // MARK: - Incremental Disk Cache Scanner

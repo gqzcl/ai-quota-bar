@@ -514,9 +514,9 @@ private struct TokenSummaryGrid: View {
                         if let ttft = totals.averageTTFTMs {
                             return "平均首字 \(TokenFormatter.formatLatencyMs(ttft))"
                         }
-                        return "AGY 实测生成速率"
+                        return "端到端实测生成速率"
                     }
-                    return "仅 AGY 记录生成耗时"
+                    return "当前范围暂无耗时样本"
                 }(),
                 accent: .mint
             )

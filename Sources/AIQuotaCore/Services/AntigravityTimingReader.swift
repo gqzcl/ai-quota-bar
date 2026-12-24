@@ -13,13 +13,27 @@ public enum AntigravityTimingReader {
     }
 
     public static func readStepTimings(dbPath: String) -> [Int: StepTiming] {
-        guard FileManager.default.fileExists(atPath: dbPath) else { return [:] }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dbPath) else { return [:] }
 
+        let fileURI = URL(fileURLWithPath: dbPath).absoluteString
+        let hasWal = fm.fileExists(atPath: dbPath + "-wal")
+
+        if hasWal {
+            // Live WAL database: open normally first, fall back to immutable if SHM cannot be created in read-only mode
+            if let live = queryStepTimings(uri: "\(fileURI)?mode=ro") {
+                return live
+            }
+        }
+        return queryStepTimings(uri: "\(fileURI)?mode=ro&immutable=1") ?? [:]
+    }
+
+    private static func queryStepTimings(uri: String) -> [Int: StepTiming]? {
         var db: OpaquePointer?
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
-        guard sqlite3_open_v2(dbPath, &db, flags, nil) == SQLITE_OK, let db = db else {
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(uri, &db, flags, nil) == SQLITE_OK, let db = db else {
             if let db = db { sqlite3_close(db) }
-            return [:]
+            return nil
         }
         defer { sqlite3_close(db) }
 
@@ -28,7 +42,7 @@ public enum AntigravityTimingReader {
         var stmt: OpaquePointer?
         let query = "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL"
         guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else {
-            return [:]
+            return nil
         }
         defer { sqlite3_finalize(stmt) }
 

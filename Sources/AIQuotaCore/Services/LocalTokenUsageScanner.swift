@@ -10,7 +10,7 @@ private struct TokenUsageDiskCache: Codable {
     var version: Int
     var entries: [String: CachedTokenFileEntry]
 
-    static let currentVersion = 2
+    static let currentVersion = 3
 
     static func empty() -> TokenUsageDiskCache {
         TokenUsageDiskCache(version: currentVersion, entries: [:])
