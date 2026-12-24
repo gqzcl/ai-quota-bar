@@ -56,6 +56,7 @@ struct TokenStatsWindowView: View {
                         totalTokens: report.totals.totalTokens,
                         elapsedSeconds: report.elapsedSeconds,
                         colorMap: colorMap,
+                        pricingOverrides: controller.dynamicModelPrices,
                         compact: false
                     )
                 }
@@ -144,6 +145,7 @@ struct PopoverTokenStatsView: View {
                     totalTokens: report.totals.totalTokens,
                     elapsedSeconds: report.elapsedSeconds,
                     colorMap: colorMap,
+                    pricingOverrides: controller.dynamicModelPrices,
                     compact: true
                 )
 
@@ -487,11 +489,13 @@ private struct TokenSummaryGrid: View {
             : [
                 GridItem(.flexible(), spacing: 10),
                 GridItem(.flexible(), spacing: 10),
+                GridItem(.flexible(), spacing: 10),
                 GridItem(.flexible(), spacing: 10)
             ]
 
         let perHour = totals.tokensPerHour(over: elapsedSeconds)
         let perMinute = totals.tokensPerMinute(over: elapsedSeconds)
+        let uncachedCost = totals.estimatedCostUSD + totals.cacheSavedCostUSD
 
         LazyVGrid(columns: columns, spacing: compact ? 8 : 10) {
             statBox(
@@ -499,6 +503,14 @@ private struct TokenSummaryGrid: View {
                 value: TokenFormatter.formatCompact(totals.totalTokens),
                 detail: "\(TokenFormatter.formatExact(totals.totalTokens)) · \(totals.requestCount) 次请求",
                 accent: .accentColor
+            )
+            statBox(
+                title: "折合 API 费用",
+                value: totals.pricedRequestCount > 0 ? TokenFormatter.formatUSD(totals.estimatedCostUSD) : "—",
+                detail: totals.unpricedRequestCount > 0
+                    ? "\(totals.unpricedRequestCount) 次未定价 · 官方公开价"
+                    : "按官方 API 公开价估算",
+                accent: .green
             )
             statBox(
                 title: "消耗速率",
@@ -541,6 +553,14 @@ private struct TokenSummaryGrid: View {
                     ? "含推理 \(TokenFormatter.formatCompact(totals.reasoningTokens))"
                     : TokenFormatter.formatExact(totals.outputTokens),
                 accent: .orange
+            )
+            statBox(
+                title: "缓存节省费用",
+                value: totals.pricedRequestCount > 0 ? TokenFormatter.formatUSD(totals.cacheSavedCostUSD) : "—",
+                detail: totals.pricedRequestCount > 0
+                    ? "无缓存需 \(TokenFormatter.formatUSD(uncachedCost))"
+                    : "暂无可计价样本",
+                accent: .indigo
             )
         }
     }
@@ -631,8 +651,9 @@ private struct DailyTrendChartCard: View {
     private func tooltipText(for bucket: DailyTokenBucket) -> String {
         var lines: [String] = [
             bucket.id,
-            "总计: \(TokenFormatter.formatExact(bucket.totals.totalTokens)) (\(bucket.totals.requestCount) 次)",
-            "输入: \(TokenFormatter.formatExact(bucket.totals.inputTokens)) · 缓存读: \(TokenFormatter.formatExact(bucket.totals.cacheReadTokens)) · 输出: \(TokenFormatter.formatExact(bucket.totals.outputTokens))"
+            "总计: \(TokenFormatter.formatExact(bucket.totals.totalTokens)) (\(bucket.totals.requestCount) 次)"
+                + (bucket.totals.pricedRequestCount > 0 ? " · ≈ \(TokenFormatter.formatUSD(bucket.totals.estimatedCostUSD))" : ""),
+            "输入: \(TokenFormatter.formatExact(bucket.totals.inputTokens)) · 缓存读: \(TokenFormatter.formatExact(bucket.totals.cacheReadTokens)) (命中 \(TokenFormatter.formatPercent(bucket.totals.cacheHitRate))) · 输出: \(TokenFormatter.formatExact(bucket.totals.outputTokens))"
         ]
         if !bucket.byModel.isEmpty {
             lines.append("── 分模型 ──")
@@ -756,6 +777,7 @@ private struct ModelBreakdownCard: View {
     let totalTokens: Int
     let elapsedSeconds: TimeInterval
     let colorMap: [String: Color]
+    let pricingOverrides: [String: ModelPrice]
     let compact: Bool
 
     var body: some View {
@@ -824,6 +846,17 @@ private struct ModelBreakdownCard: View {
                 Text("(\(TokenFormatter.formatPercent(share)))")
                     .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.secondary)
+
+                if item.totals.pricedRequestCount > 0 {
+                    Text("≈ \(TokenFormatter.formatUSD(item.totals.estimatedCostUSD))")
+                        .font(.system(size: compact ? 10 : 11, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.green)
+                        .help(pricingTooltip(for: item))
+                } else {
+                    Text("未定价")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
             }
 
             GeometryReader { geo in
@@ -837,11 +870,14 @@ private struct ModelBreakdownCard: View {
             }
             .frame(height: 5)
 
-            HStack(spacing: 8) {
+            HStack(spacing: compact ? 6 : 8) {
                 Text("入 \(TokenFormatter.formatCompact(item.totals.inputTokens))")
-                Text("缓 \(TokenFormatter.formatCompact(item.totals.cacheReadTokens))")
+                Text(compact
+                     ? "缓 \(TokenFormatter.formatCompact(item.totals.cacheReadTokens)) (\(TokenFormatter.formatPercent(item.totals.cacheHitRate)))"
+                     : "缓 \(TokenFormatter.formatCompact(item.totals.cacheReadTokens)) (命中 \(TokenFormatter.formatPercent(item.totals.cacheHitRate)))")
+                    .foregroundStyle(.teal)
                 Text("出 \(TokenFormatter.formatCompact(item.totals.outputTokens))")
-                if item.totals.reasoningTokens > 0 {
+                if !compact && item.totals.reasoningTokens > 0 {
                     Text("推理 \(TokenFormatter.formatCompact(item.totals.reasoningTokens))")
                 }
                 Text("·")
@@ -857,5 +893,26 @@ private struct ModelBreakdownCard: View {
             .font(.system(size: 10).monospacedDigit())
             .foregroundStyle(.secondary)
         }
+    }
+
+    private func pricingTooltip(for item: ModelTokenBreakdown) -> String {
+        var lines: [String] = [
+            "折合 API 费用：\(TokenFormatter.formatUSD(item.totals.estimatedCostUSD))",
+            "缓存节省费用：\(TokenFormatter.formatUSD(item.totals.cacheSavedCostUSD))",
+            "无缓存需：\(TokenFormatter.formatUSD(item.totals.estimatedCostUSD + item.totals.cacheSavedCostUSD))"
+        ]
+        if let price = ModelPricingCatalog.price(for: item.model, overrides: pricingOverrides) {
+            lines.append(String(
+                format: "单价 ($/1M)：入 $%.2f · 缓 $%.3f · 出 $%.2f",
+                price.inputPerM, price.cacheReadPerM, price.outputPerM
+            ))
+            if let threshold = price.longContextThreshold, let overIn = price.overInputPerM, let overOut = price.overOutputPerM {
+                lines.append(String(
+                    format: "超 %dK 上下文：入 $%.2f · 缓 $%.3f · 出 $%.2f",
+                    threshold / 1000, overIn, price.overCacheReadPerM ?? price.cacheReadPerM, overOut
+                ))
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 }

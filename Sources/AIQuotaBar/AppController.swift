@@ -22,6 +22,7 @@ final class AppController: ObservableObject {
     @Published var lastTokenScanDate: Date?
     @Published var codexLogFileCount: Int = 0
     @Published var antigravityLogFileCount: Int = 0
+    @Published var dynamicModelPrices: [String: ModelPrice] = [:]
 
     let storage: AIQuotaCore.AppStorage
     let quotaService: QuotaService
@@ -42,6 +43,7 @@ final class AppController: ObservableObject {
         self.settings = storage.loadSettings()
         self.accounts = storage.loadAccounts()
         self.snapshots = storage.loadSnapshots()
+        self.dynamicModelPrices = ModelPricingCatalog.loadCachedPrices(from: storage.modelPricingCacheURL).prices
 
         if accounts.isEmpty {
             let discovered = AIQuotaCore.AppStorage.discoverLocalCLIAccounts(existing: [])
@@ -74,6 +76,9 @@ final class AppController: ObservableObject {
         scheduleTimer()
         Task {
             await refreshTokenUsage()
+        }
+        Task {
+            await refreshModelPricing()
         }
         Task {
             await refreshAll()
@@ -154,7 +159,18 @@ final class AppController: ObservableObject {
     }
 
     var tokenReport: TokenUsageReport {
-        TokenUsageAggregator.buildReport(events: tokenEvents, filter: tokenFilter)
+        TokenUsageAggregator.buildReport(
+            events: tokenEvents,
+            filter: tokenFilter,
+            pricingOverrides: dynamicModelPrices
+        )
+    }
+
+    func refreshModelPricing() async {
+        let cacheURL = storage.modelPricingCacheURL
+        if let updated = await ModelPricingCatalog.refreshPricesIfNeeded(cacheURL: cacheURL), !updated.isEmpty {
+            dynamicModelPrices = updated
+        }
     }
 
     func quickTokenSummary(for provider: ProviderType) -> ProviderQuickTokenSummary? {

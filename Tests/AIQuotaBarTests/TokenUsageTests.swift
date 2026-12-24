@@ -497,6 +497,125 @@ struct TokenUsageTests {
         #expect(events[2].ttftMs == nil)
     }
 
+    // MARK: - Model Pricing & API Cost Estimation
+
+    @Test("ModelPricingCatalog normalizes suffixes, applies long-context tiers, and parses models.dev JSON")
+    func modelPricingLookupAndCostEstimation() {
+        // Direct lookup & suffix normalization
+        #expect(ModelPricingCatalog.price(for: "gpt-6.3-astra")?.inputPerM == 8)
+        #expect(ModelPricingCatalog.price(for: "gemini-helium")?.inputPerM == 1.5)
+        #expect(ModelPricingCatalog.price(for: "gemini-4-neon-xhigh")?.inputPerM == 3)
+        #expect(ModelPricingCatalog.price(for: "gemini-4-hydrogen-tiered")?.inputPerM == 1.5)
+        #expect(ModelPricingCatalog.price(for: "unknown-experimental-model") == nil)
+
+        // Standard context cost for gpt-6.3-astra: 100K in ($0.80) + 100K cache_read ($0.04) + 10K out ($0.40) = $1.24
+        // Cache saved = 100K * (8 - 0.4) / 1M = $0.76
+        let stdEvent = TokenUsageEvent(
+            id: "c1",
+            source: .codex,
+            timestamp: Date(),
+            model: "gpt-6.3-astra",
+            inputTokens: 100_000,
+            cacheReadTokens: 100_000,
+            outputTokens: 10_000
+        )
+        let stdCost = ModelPricingCatalog.estimateCost(for: stdEvent)
+        #expect(stdCost != nil)
+        #expect(abs((stdCost?.costUSD ?? 0) - 1.24) < 0.0001)
+        #expect(abs((stdCost?.savedUSD ?? 0) - 0.76) < 0.0001)
+
+        // Long context (> 272k prompt) for gpt-6.3-astra: 100K in ($1.60) + 200K cache_read ($0.16) + 10K out ($0.60) = $2.36
+        // Cache saved = 200K * (16 - 0.8) / 1M = $3.04
+        let longEvent = TokenUsageEvent(
+            id: "c2",
+            source: .codex,
+            timestamp: Date(),
+            model: "gpt-6.3-astra",
+            inputTokens: 100_000,
+            cacheReadTokens: 200_000,
+            outputTokens: 10_000
+        )
+        let longCost = ModelPricingCatalog.estimateCost(for: longEvent)
+        #expect(abs((longCost?.costUSD ?? 0) - 2.36) < 0.0001)
+        #expect(abs((longCost?.savedUSD ?? 0) - 3.04) < 0.0001)
+
+        // Parse models.dev JSON payload
+        let json = """
+        {
+          "openai": {
+            "models": {
+              "gpt-6.3-astra": {
+                "cost": {
+                  "input": 9,
+                  "output": 45,
+                  "cache_read": 0.45,
+                  "cache_write": 11,
+                  "tiers": [
+                    { "input": 18, "output": 67.5, "cache_read": 0.9, "cache_write": 22, "tier": { "type": "context", "size": 272000 } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+        """.data(using: .utf8)!
+        let parsed = ModelPricingCatalog.parseModelsDevJSON(json)
+        #expect(parsed["gpt-6.3-astra"]?.inputPerM == 9)
+        #expect(parsed["gpt-6.3-astra"]?.longContextThreshold == 272_000)
+        #expect(parsed["gpt-6.3-astra"]?.overOutputPerM == 67.5)
+        let overrideCost = ModelPricingCatalog.estimateCost(for: stdEvent, overrides: parsed)
+        #expect(abs((overrideCost?.costUSD ?? 0) - (0.9 + 0.045 + 0.45)) < 0.0001)
+    }
+
+    @Test("TokenUsageAggregator aggregates API-equivalent costs, cache savings, and per-model hit rate")
+    func aggregatorApiCostAndModelCacheHitRate() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let now = makeDate(2026, 12, 25, 12, 0, calendar: cal)
+
+        let events = [
+            // gemini-helium: input=1M ($1.50), cache_read=4M ($0.30), output=100K ($0.75) -> cost $2.55, saved $5.70, hit 80%
+            TokenUsageEvent(
+                id: "p1",
+                source: .antigravity,
+                timestamp: makeDate(2026, 12, 25, 10, 0, calendar: cal),
+                model: "gemini-helium",
+                inputTokens: 1_000_000,
+                cacheReadTokens: 4_000_000,
+                outputTokens: 100_000
+            ),
+            // unknown model -> unpriced
+            TokenUsageEvent(
+                id: "p2",
+                source: .antigravity,
+                timestamp: makeDate(2026, 12, 25, 11, 0, calendar: cal),
+                model: "mystery-model-x",
+                inputTokens: 500,
+                cacheReadTokens: 500,
+                outputTokens: 100
+            )
+        ]
+
+        let report = TokenUsageAggregator.buildReport(
+            events: events,
+            filter: TokenUsageFilter(preset: .today, now: now, calendar: cal),
+            now: now,
+            calendar: cal
+        )
+
+        #expect(report.totals.pricedRequestCount == 1)
+        #expect(report.totals.unpricedRequestCount == 1)
+        #expect(abs(report.totals.estimatedCostUSD - 2.55) < 0.0001)
+        #expect(abs(report.totals.cacheSavedCostUSD - 5.70) < 0.0001)
+
+        let helium = report.byModel.first { $0.model == "gemini-helium" }
+        #expect(helium != nil)
+        #expect(abs((helium?.totals.cacheHitRate ?? 0) - 0.80) < 0.0001)
+        #expect(abs((helium?.totals.estimatedCostUSD ?? 0) - 2.55) < 0.0001)
+        #expect(TokenFormatter.formatUSD(1234.56) == "$1,234.56")
+        #expect(TokenFormatter.formatUSD(0.0042) == "$0.0042")
+    }
+
     // MARK: - Incremental Disk Cache Scanner
 
     @Test("LocalTokenUsageScanner scans, caches, invalidates on edit, and prunes deleted files")

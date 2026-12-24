@@ -11,6 +11,7 @@ public final class AppStorage {
     public var snapshotsURL: URL { baseDirectory.appendingPathComponent("snapshots_cache.json") }
     public var secretsURL: URL { baseDirectory.appendingPathComponent("secrets.json") }
     public var tokenCacheURL: URL { baseDirectory.appendingPathComponent("token_usage_cache.json") }
+    public var modelPricingCacheURL: URL { baseDirectory.appendingPathComponent("model_pricing_cache.json") }
 
     public init(baseDirectory: URL? = nil) {
         if let dir = baseDirectory {

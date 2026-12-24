@@ -4,6 +4,7 @@ public enum TokenUsageAggregator {
     public static func buildReport(
         events: [TokenUsageEvent],
         filter: TokenUsageFilter,
+        pricingOverrides: [String: ModelPrice] = [:],
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> TokenUsageReport {
@@ -35,23 +36,25 @@ public enum TokenUsageAggregator {
             guard filter.matchesSource(event.source) else { continue }
             guard filter.matchesModel(event.model) else { continue }
 
-            totals.add(event)
-            bySource[event.source, default: .zero].add(event)
+            let costInfo = ModelPricingCatalog.estimateCost(for: event, overrides: pricingOverrides)
+
+            totals.add(event, costUSD: costInfo?.costUSD, savedUSD: costInfo?.savedUSD)
+            bySource[event.source, default: .zero].add(event, costUSD: costInfo?.costUSD, savedUSD: costInfo?.savedUSD)
 
             let modelKey = "\(event.source.rawValue):\(event.model)"
             if var existing = byModelMap[modelKey] {
-                existing.totals.add(event)
+                existing.totals.add(event, costUSD: costInfo?.costUSD, savedUSD: costInfo?.savedUSD)
                 byModelMap[modelKey] = existing
             } else {
                 var t = TokenTotals.zero
-                t.add(event)
+                t.add(event, costUSD: costInfo?.costUSD, savedUSD: costInfo?.savedUSD)
                 byModelMap[modelKey] = ModelTokenBreakdown(source: event.source, model: event.model, totals: t)
             }
 
             let bucketDate = granularity == .hourly
                 ? TokenUsageFilter.truncateToHour(event.timestamp, calendar: calendar)
                 : calendar.startOfDay(for: event.timestamp)
-            trendMap[bucketDate, default: .zero].add(event)
+            trendMap[bucketDate, default: .zero].add(event, costUSD: costInfo?.costUSD, savedUSD: costInfo?.savedUSD)
 
             var bucketModels = trendModelMap[bucketDate] ?? [:]
             if var seg = bucketModels[modelKey] {

@@ -213,6 +213,10 @@ public struct TokenTotals: Codable, Equatable, Sendable {
     public var totalDurationMs: Int
     public var ttftCount: Int
     public var totalTTFTMs: Int
+    public var estimatedCostUSD: Double
+    public var cacheSavedCostUSD: Double
+    public var pricedRequestCount: Int
+    public var unpricedRequestCount: Int
 
     public init(
         inputTokens: Int = 0,
@@ -224,7 +228,11 @@ public struct TokenTotals: Codable, Equatable, Sendable {
         timedOutputTokens: Int = 0,
         totalDurationMs: Int = 0,
         ttftCount: Int = 0,
-        totalTTFTMs: Int = 0
+        totalTTFTMs: Int = 0,
+        estimatedCostUSD: Double = 0,
+        cacheSavedCostUSD: Double = 0,
+        pricedRequestCount: Int = 0,
+        unpricedRequestCount: Int = 0
     ) {
         self.inputTokens = inputTokens
         self.cacheReadTokens = cacheReadTokens
@@ -236,6 +244,10 @@ public struct TokenTotals: Codable, Equatable, Sendable {
         self.totalDurationMs = totalDurationMs
         self.ttftCount = ttftCount
         self.totalTTFTMs = totalTTFTMs
+        self.estimatedCostUSD = estimatedCostUSD
+        self.cacheSavedCostUSD = cacheSavedCostUSD
+        self.pricedRequestCount = pricedRequestCount
+        self.unpricedRequestCount = unpricedRequestCount
     }
 
     public static let zero = TokenTotals()
@@ -274,7 +286,7 @@ public struct TokenTotals: Codable, Equatable, Sendable {
         return Double(totalTokens) / (elapsedSeconds / 60.0)
     }
 
-    public mutating func add(_ event: TokenUsageEvent) {
+    public mutating func add(_ event: TokenUsageEvent, costUSD: Double? = nil, savedUSD: Double? = nil) {
         inputTokens += event.inputTokens
         cacheReadTokens += event.cacheReadTokens
         cacheWriteTokens += event.cacheWriteTokens
@@ -288,6 +300,13 @@ public struct TokenTotals: Codable, Equatable, Sendable {
         if let ttft = event.ttftMs, ttft >= 0 {
             totalTTFTMs += ttft
             ttftCount += 1
+        }
+        if let costUSD = costUSD {
+            estimatedCostUSD += costUSD
+            cacheSavedCostUSD += max(0, savedUSD ?? 0)
+            pricedRequestCount += 1
+        } else {
+            unpricedRequestCount += 1
         }
     }
 }
@@ -470,5 +489,24 @@ public enum TokenFormatter {
             return String(format: "%.0fms", clamped)
         }
         return String(format: "%.1fs", clamped / 1000.0)
+    }
+
+    public static func formatUSD(_ amount: Double) -> String {
+        let clamped = max(0, amount)
+        if clamped <= 0 {
+            return "$0.00"
+        }
+        if clamped < 0.01 {
+            return String(format: "$%.4f", clamped)
+        }
+        if clamped >= 1000 {
+            let formatter = NumberFormatter()
+            formatter.numberStyle = .decimal
+            formatter.minimumFractionDigits = 2
+            formatter.maximumFractionDigits = 2
+            let formatted = formatter.string(from: NSNumber(value: clamped)) ?? String(format: "%.2f", clamped)
+            return "$\(formatted)"
+        }
+        return String(format: "$%.2f", clamped)
     }
 }
