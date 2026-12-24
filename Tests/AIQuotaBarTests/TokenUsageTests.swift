@@ -261,6 +261,171 @@ struct TokenUsageTests {
         #expect(singleHour.daily.count == 1)
     }
 
+    @Test("TokenUsageAggregator populates per-bucket model segments ordered by global usage")
+    func aggregatorStackedModelSegments() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let now = makeDate(2026, 12, 24, 15, 0, calendar: cal)
+
+        let events = [
+            // Day 24: model B (600) + model A (200)
+            TokenUsageEvent(id: "s1", source: .antigravity, timestamp: makeDate(2026, 12, 24, 10, 0, calendar: cal), model: "gemini-4-neon", inputTokens: 500, outputTokens: 100),
+            TokenUsageEvent(id: "s2", source: .codex, timestamp: makeDate(2026, 12, 24, 11, 0, calendar: cal), model: "gpt-6.3-astra", inputTokens: 150, outputTokens: 50),
+            // Day 23: model A (1000) -> global order must be A (1200) before B (600)
+            TokenUsageEvent(id: "s3", source: .codex, timestamp: makeDate(2026, 12, 23, 14, 0, calendar: cal), model: "gpt-6.3-astra", inputTokens: 800, outputTokens: 200),
+            // Day 24 hour 10 also has model A (50) -> wait keep clean: extra event at hour 10
+            TokenUsageEvent(id: "s4", source: .codex, timestamp: makeDate(2026, 12, 24, 10, 30, calendar: cal), model: "gpt-6.3-astra", inputTokens: 40, outputTokens: 10)
+        ]
+
+        // Daily view (7 days)
+        let dailyReport = TokenUsageAggregator.buildReport(
+            events: events,
+            filter: TokenUsageFilter(preset: .last7Days, now: now, calendar: cal),
+            now: now,
+            calendar: cal
+        )
+        #expect(dailyReport.byModel.map(\.model) == ["gpt-6.3-astra", "gemini-4-neon"])
+        let day24 = dailyReport.daily.first { $0.id == "2026-12-24" }
+        #expect(day24 != nil)
+        // Global rank puts gpt-6.3-astra first even though on day 24 gemini-4-neon has more tokens (600 vs 250)
+        #expect(day24?.byModel.map(\.model) == ["gpt-6.3-astra", "gemini-4-neon"])
+        #expect(day24?.byModel.map(\.tokens) == [250, 600])
+        #expect(day24?.byModel.reduce(0) { $0 + $1.tokens } == day24?.totals.totalTokens)
+
+        // Hourly view (today)
+        let hourlyReport = TokenUsageAggregator.buildReport(
+            events: events,
+            filter: TokenUsageFilter(preset: .today, now: now, calendar: cal),
+            now: now,
+            calendar: cal
+        )
+        let hour10 = hourlyReport.daily.first { $0.id == "2026-12-24 10:00" }
+        #expect(hour10 != nil)
+        #expect(hour10?.byModel.map(\.model) == ["gemini-4-neon", "gpt-6.3-astra"])
+        #expect(hour10?.byModel.map(\.tokens) == [600, 50])
+        #expect(hour10?.byModel.reduce(0) { $0 + $1.tokens } == hour10?.totals.totalTokens)
+    }
+
+    // MARK: - Protobuf Step Timing & Rates
+
+    private func encodeVarint(_ value: UInt64) -> [UInt8] {
+        var v = value
+        var bytes: [UInt8] = []
+        repeat {
+            var b = UInt8(v & 0x7F)
+            v >>= 7
+            if v != 0 { b |= 0x80 }
+            bytes.append(b)
+        } while v != 0
+        return bytes
+    }
+
+    private func encodeLengthDelimited(fieldNumber: Int, payload: [UInt8]) -> [UInt8] {
+        var bytes: [UInt8] = []
+        bytes.append(contentsOf: encodeVarint(UInt64((fieldNumber << 3) | 2)))
+        bytes.append(contentsOf: encodeVarint(UInt64(payload.count)))
+        bytes.append(contentsOf: payload)
+        return bytes
+    }
+
+    private func encodeTimestampField(fieldNumber: Int, seconds: UInt64, nanos: UInt64) -> [UInt8] {
+        var inner: [UInt8] = []
+        inner.append(contentsOf: encodeVarint(UInt64((1 << 3) | 0)))
+        inner.append(contentsOf: encodeVarint(seconds))
+        inner.append(contentsOf: encodeVarint(UInt64((2 << 3) | 0)))
+        inner.append(contentsOf: encodeVarint(nanos))
+        return encodeLengthDelimited(fieldNumber: fieldNumber, payload: inner)
+    }
+
+    @Test("AntigravityTimingReader parses CortexStepMetadata timestamps into durationMs and ttftMs")
+    func agyStepMetadataTimingProtobuf() {
+        var pb: [UInt8] = []
+        // field 1: created_at = 1800000000.100s
+        pb.append(contentsOf: encodeTimestampField(fieldNumber: 1, seconds: 1_800_000_000, nanos: 100_000_000))
+        // field 6: viewable_at = 1800000001.600s -> TTFT = 1500ms
+        pb.append(contentsOf: encodeTimestampField(fieldNumber: 6, seconds: 1_800_000_001, nanos: 600_000_000))
+        // field 7: finished_generating_at = 1800000004.100s -> duration = 4000ms
+        pb.append(contentsOf: encodeTimestampField(fieldNumber: 7, seconds: 1_800_000_004, nanos: 100_000_000))
+
+        let timing = AntigravityTimingReader.parseStepMetadataProtobuf(Data(pb))
+        #expect(timing != nil)
+        #expect(timing?.durationMs == 4000)
+        #expect(timing?.ttftMs == 1500)
+    }
+
+    @Test("TokenUsageAggregator computes burn rates and AGY-only output generation speed")
+    func aggregatorRatesAndTTFT() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        // Today at 04:00 -> elapsedSeconds for .today is 4 hours (14400s)
+        let now = makeDate(2026, 12, 24, 4, 0, calendar: cal)
+
+        let events = [
+            // AGY event with timing: 400 output tokens in 2000ms -> 200 tok/s, TTFT = 800ms
+            TokenUsageEvent(
+                id: "t1",
+                source: .antigravity,
+                timestamp: makeDate(2026, 12, 24, 1, 0, calendar: cal),
+                model: "gemini-4-neon",
+                inputTokens: 1600,
+                outputTokens: 400,
+                durationMs: 2000,
+                ttftMs: 800
+            ),
+            // Codex event without timing: must NOT dilute AGY's outputTokensPerSecond
+            TokenUsageEvent(
+                id: "t2",
+                source: .codex,
+                timestamp: makeDate(2026, 12, 24, 2, 0, calendar: cal),
+                model: "gpt-6.3-astra",
+                inputTokens: 1000,
+                outputTokens: 1000
+            ),
+            // AGY event with timing: 200 output tokens in 2000ms, TTFT = 1200ms
+            // Combined timed: 600 / 4.0s = 150 tok/s, avg TTFT = 1000ms
+            TokenUsageEvent(
+                id: "t3",
+                source: .antigravity,
+                timestamp: makeDate(2026, 12, 24, 3, 0, calendar: cal),
+                model: "gemini-4-neon",
+                inputTokens: 1800,
+                outputTokens: 200,
+                durationMs: 2000,
+                ttftMs: 1200
+            )
+        ]
+
+        // Total = 2000 + 2000 + 2000 = 6000 over 4h -> 1500/h, 25/m
+        let todayReport = TokenUsageAggregator.buildReport(
+            events: events,
+            filter: TokenUsageFilter(preset: .today, now: now, calendar: cal),
+            now: now,
+            calendar: cal
+        )
+        #expect(abs(todayReport.elapsedSeconds - 14400) < 1)
+        #expect(abs(todayReport.tokensPerHour - 1500) < 0.01)
+        #expect(abs(todayReport.tokensPerMinute - 25) < 0.01)
+        #expect(abs((todayReport.totals.outputTokensPerSecond ?? 0) - 150) < 0.01)
+        #expect(abs((todayReport.totals.averageTTFTMs ?? 0) - 1000) < 0.01)
+
+        // Historical custom range 01:00 ~ 02:00 (2h span) -> t1 + t2 = 4000 / 2h = 2000/h
+        let customReport = TokenUsageAggregator.buildReport(
+            events: events,
+            filter: TokenUsageFilter(
+                preset: .custom,
+                customStartDate: makeDate(2026, 12, 24, 1, 0, calendar: cal),
+                customEndDate: makeDate(2026, 12, 24, 2, 0, calendar: cal),
+                now: now,
+                calendar: cal
+            ),
+            now: now,
+            calendar: cal
+        )
+        #expect(abs(customReport.elapsedSeconds - 7200) < 1)
+        #expect(abs(customReport.tokensPerHour - 2000) < 0.01)
+        #expect(abs((customReport.totals.outputTokensPerSecond ?? 0) - 200) < 0.01)
+    }
+
     // MARK: - Incremental Disk Cache Scanner
 
     @Test("LocalTokenUsageScanner scans, caches, invalidates on edit, and prunes deleted files")

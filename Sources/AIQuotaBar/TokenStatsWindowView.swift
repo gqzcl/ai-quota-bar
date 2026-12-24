@@ -1,6 +1,35 @@
 import SwiftUI
 import AIQuotaCore
 
+// MARK: - Model Color Palette
+
+private enum ModelColorPalette {
+    static let colors: [Color] = [
+        Color(red: 0.22, green: 0.56, blue: 0.96), // Blue
+        Color(red: 0.13, green: 0.72, blue: 0.62), // Teal
+        Color(red: 0.95, green: 0.58, blue: 0.18), // Amber
+        Color(red: 0.60, green: 0.42, blue: 0.94), // Purple
+        Color(red: 0.92, green: 0.36, blue: 0.48), // Rose
+        Color(red: 0.25, green: 0.74, blue: 0.38), // Green
+        Color(red: 0.18, green: 0.70, blue: 0.88), // Cyan
+        Color(red: 0.86, green: 0.46, blue: 0.78), // Orchid
+        Color(red: 0.93, green: 0.73, blue: 0.20), // Gold
+        Color(red: 0.52, green: 0.58, blue: 0.68)  // Slate
+    ]
+
+    static func colorMap(for items: [ModelTokenBreakdown]) -> [String: Color] {
+        var map: [String: Color] = [:]
+        for (idx, item) in items.enumerated() {
+            map[item.id] = colors[idx % colors.count]
+        }
+        return map
+    }
+
+    static func color(for id: String, in map: [String: Color]) -> Color {
+        map[id] ?? Color.accentColor
+    }
+}
+
 // MARK: - Standalone Token Stats Window
 
 struct TokenStatsWindowView: View {
@@ -8,15 +37,27 @@ struct TokenStatsWindowView: View {
 
     var body: some View {
         let report = controller.tokenReport
+        let colorMap = ModelColorPalette.colorMap(for: report.byModel)
         VStack(spacing: 0) {
             headerBar
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     TokenFilterPanel(controller: controller, availableModels: report.availableModels, compact: false)
-                    TokenSummaryGrid(totals: report.totals, compact: false)
-                    DailyTrendChartCard(buckets: report.daily, granularity: report.trendGranularity)
-                    ModelBreakdownCard(items: report.byModel, totalTokens: report.totals.totalTokens, compact: false)
+                    TokenSummaryGrid(totals: report.totals, elapsedSeconds: report.elapsedSeconds, compact: false)
+                    DailyTrendChartCard(
+                        buckets: report.daily,
+                        granularity: report.trendGranularity,
+                        models: report.byModel,
+                        colorMap: colorMap
+                    )
+                    ModelBreakdownCard(
+                        items: report.byModel,
+                        totalTokens: report.totals.totalTokens,
+                        elapsedSeconds: report.elapsedSeconds,
+                        colorMap: colorMap,
+                        compact: false
+                    )
                 }
                 .padding(16)
             }
@@ -93,11 +134,18 @@ struct PopoverTokenStatsView: View {
 
     var body: some View {
         let report = controller.tokenReport
+        let colorMap = ModelColorPalette.colorMap(for: report.byModel)
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 TokenFilterPanel(controller: controller, availableModels: report.availableModels, compact: true)
-                TokenSummaryGrid(totals: report.totals, compact: true)
-                ModelBreakdownCard(items: report.byModel, totalTokens: report.totals.totalTokens, compact: true)
+                TokenSummaryGrid(totals: report.totals, elapsedSeconds: report.elapsedSeconds, compact: true)
+                ModelBreakdownCard(
+                    items: report.byModel,
+                    totalTokens: report.totals.totalTokens,
+                    elapsedSeconds: report.elapsedSeconds,
+                    colorMap: colorMap,
+                    compact: true
+                )
 
                 Button {
                     onOpenFullWindow()
@@ -430,6 +478,7 @@ private struct TokenFilterPanel: View {
 
 private struct TokenSummaryGrid: View {
     let totals: TokenTotals
+    let elapsedSeconds: TimeInterval
     let compact: Bool
 
     var body: some View {
@@ -438,9 +487,11 @@ private struct TokenSummaryGrid: View {
             : [
                 GridItem(.flexible(), spacing: 10),
                 GridItem(.flexible(), spacing: 10),
-                GridItem(.flexible(), spacing: 10),
                 GridItem(.flexible(), spacing: 10)
             ]
+
+        let perHour = totals.tokensPerHour(over: elapsedSeconds)
+        let perMinute = totals.tokensPerMinute(over: elapsedSeconds)
 
         LazyVGrid(columns: columns, spacing: compact ? 8 : 10) {
             statBox(
@@ -448,6 +499,26 @@ private struct TokenSummaryGrid: View {
                 value: TokenFormatter.formatCompact(totals.totalTokens),
                 detail: "\(TokenFormatter.formatExact(totals.totalTokens)) · \(totals.requestCount) 次请求",
                 accent: .accentColor
+            )
+            statBox(
+                title: "消耗速率",
+                value: TokenFormatter.formatRate(perHour, unit: "h"),
+                detail: "均速 \(TokenFormatter.formatRate(perMinute, unit: "m"))",
+                accent: .purple
+            )
+            statBox(
+                title: "输出速率",
+                value: totals.outputTokensPerSecond.map { TokenFormatter.formatTokensPerSecond($0) } ?? "—",
+                detail: {
+                    if let tps = totals.outputTokensPerSecond, tps > 0 {
+                        if let ttft = totals.averageTTFTMs {
+                            return "平均首字 \(TokenFormatter.formatLatencyMs(ttft))"
+                        }
+                        return "AGY 实测生成速率"
+                    }
+                    return "仅 AGY 记录生成耗时"
+                }(),
+                accent: .mint
             )
             statBox(
                 title: "非缓存输入",
@@ -511,9 +582,19 @@ private struct TokenSummaryGrid: View {
 private struct DailyTrendChartCard: View {
     let buckets: [DailyTokenBucket]
     let granularity: TrendGranularity
+    let models: [ModelTokenBreakdown]
+    let colorMap: [String: Color]
 
     private var maxTokens: Int {
         max(1, buckets.map { $0.totals.totalTokens }.max() ?? 1)
+    }
+
+    private var duplicateModelNames: Set<String> {
+        var counts: [String: Int] = [:]
+        for m in models {
+            counts[m.model, default: 0] += 1
+        }
+        return Set(counts.filter { $0.value > 1 }.keys)
     }
 
     private static let dayLabelFormatter: DateFormatter = {
@@ -547,7 +628,54 @@ private struct DailyTrendChartCard: View {
         }
     }
 
+    private func tooltipText(for bucket: DailyTokenBucket) -> String {
+        var lines: [String] = [
+            bucket.id,
+            "总计: \(TokenFormatter.formatExact(bucket.totals.totalTokens)) (\(bucket.totals.requestCount) 次)",
+            "输入: \(TokenFormatter.formatExact(bucket.totals.inputTokens)) · 缓存读: \(TokenFormatter.formatExact(bucket.totals.cacheReadTokens)) · 输出: \(TokenFormatter.formatExact(bucket.totals.outputTokens))"
+        ]
+        if !bucket.byModel.isEmpty {
+            lines.append("── 分模型 ──")
+            let dupNames = duplicateModelNames
+            for seg in bucket.byModel {
+                let name = dupNames.contains(seg.model) ? "\(seg.model) (\(seg.source.shortName))" : seg.model
+                lines.append("• \(name): \(TokenFormatter.formatExact(seg.tokens))")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    @ViewBuilder
+    private func stackedBar(for bucket: DailyTokenBucket) -> some View {
+        let total = bucket.totals.totalTokens
+        if total <= 0 {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(Color.primary.opacity(0.06))
+                .frame(height: 2)
+        } else {
+            let barHeight = max(4, 104 * CGFloat(total) / CGFloat(maxTokens))
+            if bucket.byModel.isEmpty {
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .fill(Color.accentColor)
+                    .frame(height: barHeight)
+            } else {
+                // Render highest-volume model at the bottom so layers stay visually stable across buckets
+                VStack(spacing: 0) {
+                    ForEach(Array(bucket.byModel.reversed())) { seg in
+                        let fraction = CGFloat(seg.tokens) / CGFloat(total)
+                        Rectangle()
+                            .fill(ModelColorPalette.color(for: seg.id, in: colorMap))
+                            .frame(height: max(0.5, barHeight * fraction))
+                    }
+                }
+                .frame(height: barHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            }
+        }
+    }
+
     var body: some View {
+        let dupNames = duplicateModelNames
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(granularity == .hourly ? "每小时消耗趋势" : "每日消耗趋势")
@@ -556,6 +684,25 @@ private struct DailyTrendChartCard: View {
                 Text("峰值 \(TokenFormatter.formatCompact(maxTokens == 1 && buckets.allSatisfy { $0.totals.totalTokens == 0 } ? 0 : maxTokens))")
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.secondary)
+            }
+
+            if !models.isEmpty && !buckets.allSatisfy({ $0.totals.totalTokens == 0 }) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(models) { item in
+                            let name = dupNames.contains(item.model) ? "\(item.model) (\(item.source.shortName))" : item.model
+                            HStack(spacing: 4) {
+                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .fill(ModelColorPalette.color(for: item.id, in: colorMap))
+                                    .frame(width: 8, height: 8)
+                                Text(name)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
             }
 
             if buckets.isEmpty || buckets.allSatisfy({ $0.totals.totalTokens == 0 }) {
@@ -567,20 +714,17 @@ private struct DailyTrendChartCard: View {
             } else {
                 HStack(alignment: .bottom, spacing: buckets.count > 20 ? 3 : 6) {
                     ForEach(Array(buckets.enumerated()), id: \.element.id) { idx, bucket in
-                        let ratio = CGFloat(bucket.totals.totalTokens) / CGFloat(maxTokens)
                         let showLabel = shouldShowLabel(index: idx, total: buckets.count)
                         VStack(spacing: 4) {
                             Spacer(minLength: 0)
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(bucket.totals.totalTokens > 0 ? Color.accentColor : Color.primary.opacity(0.06))
-                                .frame(height: max(bucket.totals.totalTokens > 0 ? 4 : 2, 104 * ratio))
+                            stackedBar(for: bucket)
                             Text(showLabel ? label(for: bucket, index: idx) : " ")
                                 .font(.system(size: 9).monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity)
-                        .help("\(bucket.id)\n总计: \(TokenFormatter.formatExact(bucket.totals.totalTokens)) (\(bucket.totals.requestCount) 次)\n输入: \(TokenFormatter.formatExact(bucket.totals.inputTokens)) · 缓存读: \(TokenFormatter.formatExact(bucket.totals.cacheReadTokens)) · 输出: \(TokenFormatter.formatExact(bucket.totals.outputTokens))")
+                        .help(tooltipText(for: bucket))
                     }
                 }
                 .frame(height: 126)
@@ -610,6 +754,8 @@ private struct DailyTrendChartCard: View {
 private struct ModelBreakdownCard: View {
     let items: [ModelTokenBreakdown]
     let totalTokens: Int
+    let elapsedSeconds: TimeInterval
+    let colorMap: [String: Color]
     let compact: Bool
 
     var body: some View {
@@ -650,16 +796,21 @@ private struct ModelBreakdownCard: View {
 
     private func modelRow(_ item: ModelTokenBreakdown) -> some View {
         let share = totalTokens > 0 ? Double(item.totals.totalTokens) / Double(totalTokens) : 0
-        let tint: Color = item.source == .codex ? .teal : .mint
+        let barColor = ModelColorPalette.color(for: item.id, in: colorMap)
+        let sourceTint: Color = item.source == .codex ? .teal : .mint
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
+                Circle()
+                    .fill(barColor)
+                    .frame(width: 7, height: 7)
+
                 Text(item.source.shortName)
                     .font(.system(size: 9.5, weight: .semibold))
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(tint.opacity(0.16))
-                    .foregroundStyle(tint)
+                    .background(sourceTint.opacity(0.16))
+                    .foregroundStyle(sourceTint)
                     .clipShape(Capsule())
 
                 Text(item.model)
@@ -680,7 +831,7 @@ private struct ModelBreakdownCard: View {
                     Capsule()
                         .fill(Color.primary.opacity(0.07))
                     Capsule()
-                        .fill(tint)
+                        .fill(barColor)
                         .frame(width: max(3, geo.size.width * CGFloat(max(0, min(1, share)))))
                 }
             }
@@ -692,6 +843,13 @@ private struct ModelBreakdownCard: View {
                 Text("出 \(TokenFormatter.formatCompact(item.totals.outputTokens))")
                 if item.totals.reasoningTokens > 0 {
                     Text("推理 \(TokenFormatter.formatCompact(item.totals.reasoningTokens))")
+                }
+                Text("·")
+                    .foregroundStyle(.tertiary)
+                Text(TokenFormatter.formatRate(item.totals.tokensPerHour(over: elapsedSeconds), unit: "h"))
+                if let tps = item.totals.outputTokensPerSecond {
+                    Text(TokenFormatter.formatTokensPerSecond(tps))
+                        .foregroundStyle(.mint)
                 }
                 Spacer()
                 Text("\(item.totals.requestCount) 次请求")

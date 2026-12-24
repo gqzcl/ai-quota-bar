@@ -28,6 +28,7 @@ public enum TokenUsageAggregator {
         var bySource: [TokenSource: TokenTotals] = [:]
         var byModelMap: [String: ModelTokenBreakdown] = [:]
         var trendMap: [Date: TokenTotals] = [:]
+        var trendModelMap: [Date: [String: BucketModelSegment]] = [:]
 
         for event in events {
             guard event.timestamp >= start && event.timestamp < endExclusive else { continue }
@@ -51,6 +52,15 @@ public enum TokenUsageAggregator {
                 ? TokenUsageFilter.truncateToHour(event.timestamp, calendar: calendar)
                 : calendar.startOfDay(for: event.timestamp)
             trendMap[bucketDate, default: .zero].add(event)
+
+            var bucketModels = trendModelMap[bucketDate] ?? [:]
+            if var seg = bucketModels[modelKey] {
+                seg.tokens += event.totalTokens
+                bucketModels[modelKey] = seg
+            } else {
+                bucketModels[modelKey] = BucketModelSegment(source: event.source, model: event.model, tokens: event.totalTokens)
+            }
+            trendModelMap[bucketDate] = bucketModels
         }
 
         let byModel = byModelMap.values.sorted { lhs, rhs in
@@ -63,6 +73,23 @@ public enum TokenUsageAggregator {
             return lhs.source.rawValue < rhs.source.rawValue
         }
 
+        var modelRank: [String: Int] = [:]
+        for (idx, item) in byModel.enumerated() {
+            modelRank[item.id] = idx
+        }
+
+        func sortedSegments(for date: Date) -> [BucketModelSegment] {
+            guard let map = trendModelMap[date] else { return [] }
+            return map.values
+                .filter { $0.tokens > 0 }
+                .sorted { lhs, rhs in
+                    let lRank = modelRank[lhs.id] ?? Int.max
+                    let rRank = modelRank[rhs.id] ?? Int.max
+                    if lRank != rRank { return lRank < rRank }
+                    return lhs.tokens > rhs.tokens
+                }
+        }
+
         var daily: [DailyTokenBucket] = []
         if granularity == .hourly {
             var cursor = TokenUsageFilter.truncateToHour(start, calendar: calendar)
@@ -71,7 +98,8 @@ public enum TokenUsageAggregator {
                 daily.append(DailyTokenBucket(
                     id: hourKey(for: cursor, calendar: calendar),
                     date: cursor,
-                    totals: trendMap[cursor] ?? .zero
+                    totals: trendMap[cursor] ?? .zero,
+                    byModel: sortedSegments(for: cursor)
                 ))
                 guard let next = calendar.date(byAdding: .hour, value: 1, to: cursor), next > cursor else { break }
                 cursor = next
@@ -85,7 +113,8 @@ public enum TokenUsageAggregator {
                     daily.append(DailyTokenBucket(
                         id: dayKey(for: cursor, calendar: calendar),
                         date: cursor,
-                        totals: trendMap[cursor] ?? .zero
+                        totals: trendMap[cursor] ?? .zero,
+                        byModel: sortedSegments(for: cursor)
                     ))
                     guard let next = calendar.date(byAdding: .day, value: 1, to: cursor), next > cursor else { break }
                     cursor = next
@@ -95,11 +124,20 @@ public enum TokenUsageAggregator {
                     DailyTokenBucket(
                         id: dayKey(for: date, calendar: calendar),
                         date: date,
-                        totals: trendMap[date] ?? .zero
+                        totals: trendMap[date] ?? .zero,
+                        byModel: sortedSegments(for: date)
                     )
                 }
             }
         }
+
+        let rawElapsed: TimeInterval
+        if start < now && endExclusive > now {
+            rawElapsed = now.timeIntervalSince(start)
+        } else {
+            rawElapsed = endExclusive.timeIntervalSince(start)
+        }
+        let elapsedSeconds = max(60.0, rawElapsed)
 
         return TokenUsageReport(
             totals: totals,
@@ -107,6 +145,7 @@ public enum TokenUsageAggregator {
             bySource: bySource,
             daily: daily,
             trendGranularity: granularity,
+            elapsedSeconds: elapsedSeconds,
             availableModels: availableModels,
             availableModelsBySource: availableModelsBySource
         )

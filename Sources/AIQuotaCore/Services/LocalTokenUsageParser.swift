@@ -44,7 +44,11 @@ public enum LocalTokenUsageParser {
         return (trimmed, nil)
     }
 
-    public static func parseAntigravityTranscript(data: Data, conversationId: String) -> [TokenUsageEvent] {
+    public static func parseAntigravityTranscript(
+        data: Data,
+        conversationId: String,
+        stepTimings: [Int: AntigravityTimingReader.StepTiming] = [:]
+    ) -> [TokenUsageEvent] {
         guard !data.isEmpty else { return [] }
         let dateParsers = DateParsers()
 
@@ -69,6 +73,7 @@ public enum LocalTokenUsageParser {
 
             let rawModel = (obj["model"] as? String) ?? ""
             let (model, effort) = splitAntigravityModelEffort(rawModel)
+            let timing = stepTimings[stepIndex]
 
             let event = TokenUsageEvent(
                 id: "agy:\(conversationId):\(stepIndex)",
@@ -80,7 +85,9 @@ public enum LocalTokenUsageParser {
                 cacheReadTokens: cacheRead,
                 cacheWriteTokens: 0,
                 outputTokens: outputTokens,
-                reasoningTokens: 0
+                reasoningTokens: 0,
+                durationMs: timing?.durationMs,
+                ttftMs: timing?.ttftMs
             )
 
             if eventByStep[stepIndex] == nil {

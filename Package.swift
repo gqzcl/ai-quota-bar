@@ -13,7 +13,10 @@ let package = Package(
     targets: [
         .target(
             name: "AIQuotaCore",
-            path: "Sources/AIQuotaCore"
+            path: "Sources/AIQuotaCore",
+            linkerSettings: [
+                .linkedLibrary("sqlite3")
+            ]
         ),
         .executableTarget(
             name: "AIQuotaBar",

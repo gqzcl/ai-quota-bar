@@ -39,6 +39,8 @@ public struct TokenUsageEvent: Codable, Equatable, Sendable {
     public var cacheWriteTokens: Int
     public var outputTokens: Int
     public var reasoningTokens: Int
+    public var durationMs: Int?
+    public var ttftMs: Int?
 
     public init(
         id: String,
@@ -50,7 +52,9 @@ public struct TokenUsageEvent: Codable, Equatable, Sendable {
         cacheReadTokens: Int = 0,
         cacheWriteTokens: Int = 0,
         outputTokens: Int,
-        reasoningTokens: Int = 0
+        reasoningTokens: Int = 0,
+        durationMs: Int? = nil,
+        ttftMs: Int? = nil
     ) {
         self.id = id
         self.source = source
@@ -62,6 +66,8 @@ public struct TokenUsageEvent: Codable, Equatable, Sendable {
         self.cacheWriteTokens = max(0, cacheWriteTokens)
         self.outputTokens = max(0, outputTokens)
         self.reasoningTokens = max(0, reasoningTokens)
+        self.durationMs = durationMs.flatMap { $0 > 0 ? $0 : nil }
+        self.ttftMs = ttftMs.flatMap { $0 >= 0 ? $0 : nil }
     }
 
     public var totalTokens: Int {
@@ -203,6 +209,10 @@ public struct TokenTotals: Codable, Equatable, Sendable {
     public var outputTokens: Int
     public var reasoningTokens: Int
     public var requestCount: Int
+    public var timedOutputTokens: Int
+    public var totalDurationMs: Int
+    public var ttftCount: Int
+    public var totalTTFTMs: Int
 
     public init(
         inputTokens: Int = 0,
@@ -210,7 +220,11 @@ public struct TokenTotals: Codable, Equatable, Sendable {
         cacheWriteTokens: Int = 0,
         outputTokens: Int = 0,
         reasoningTokens: Int = 0,
-        requestCount: Int = 0
+        requestCount: Int = 0,
+        timedOutputTokens: Int = 0,
+        totalDurationMs: Int = 0,
+        ttftCount: Int = 0,
+        totalTTFTMs: Int = 0
     ) {
         self.inputTokens = inputTokens
         self.cacheReadTokens = cacheReadTokens
@@ -218,6 +232,10 @@ public struct TokenTotals: Codable, Equatable, Sendable {
         self.outputTokens = outputTokens
         self.reasoningTokens = reasoningTokens
         self.requestCount = requestCount
+        self.timedOutputTokens = timedOutputTokens
+        self.totalDurationMs = totalDurationMs
+        self.ttftCount = ttftCount
+        self.totalTTFTMs = totalTTFTMs
     }
 
     public static let zero = TokenTotals()
@@ -236,6 +254,26 @@ public struct TokenTotals: Codable, Equatable, Sendable {
         return Double(cacheReadTokens) / Double(prompt)
     }
 
+    public var outputTokensPerSecond: Double? {
+        guard totalDurationMs > 0 && timedOutputTokens > 0 else { return nil }
+        return Double(timedOutputTokens) / (Double(totalDurationMs) / 1000.0)
+    }
+
+    public var averageTTFTMs: Double? {
+        guard ttftCount > 0 else { return nil }
+        return Double(totalTTFTMs) / Double(ttftCount)
+    }
+
+    public func tokensPerHour(over elapsedSeconds: TimeInterval) -> Double {
+        guard elapsedSeconds > 0 else { return 0 }
+        return Double(totalTokens) / (elapsedSeconds / 3600.0)
+    }
+
+    public func tokensPerMinute(over elapsedSeconds: TimeInterval) -> Double {
+        guard elapsedSeconds > 0 else { return 0 }
+        return Double(totalTokens) / (elapsedSeconds / 60.0)
+    }
+
     public mutating func add(_ event: TokenUsageEvent) {
         inputTokens += event.inputTokens
         cacheReadTokens += event.cacheReadTokens
@@ -243,6 +281,14 @@ public struct TokenTotals: Codable, Equatable, Sendable {
         outputTokens += event.outputTokens
         reasoningTokens += event.reasoningTokens
         requestCount += 1
+        if let dur = event.durationMs, dur > 0, event.outputTokens > 0 {
+            timedOutputTokens += event.outputTokens
+            totalDurationMs += dur
+        }
+        if let ttft = event.ttftMs, ttft >= 0 {
+            totalTTFTMs += ttft
+            ttftCount += 1
+        }
     }
 }
 
@@ -259,15 +305,30 @@ public struct ModelTokenBreakdown: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct BucketModelSegment: Identifiable, Equatable, Sendable {
+    public var id: String { "\(source.rawValue):\(model)" }
+    public var source: TokenSource
+    public var model: String
+    public var tokens: Int
+
+    public init(source: TokenSource, model: String, tokens: Int) {
+        self.source = source
+        self.model = model
+        self.tokens = tokens
+    }
+}
+
 public struct DailyTokenBucket: Identifiable, Equatable, Sendable {
     public var id: String
     public var date: Date
     public var totals: TokenTotals
+    public var byModel: [BucketModelSegment]
 
-    public init(id: String, date: Date, totals: TokenTotals) {
+    public init(id: String, date: Date, totals: TokenTotals, byModel: [BucketModelSegment] = []) {
         self.id = id
         self.date = date
         self.totals = totals
+        self.byModel = byModel
     }
 }
 
@@ -277,8 +338,17 @@ public struct TokenUsageReport: Equatable, Sendable {
     public var bySource: [TokenSource: TokenTotals]
     public var daily: [DailyTokenBucket]
     public var trendGranularity: TrendGranularity
+    public var elapsedSeconds: TimeInterval
     public var availableModels: [String]
     public var availableModelsBySource: [TokenSource: [String]]
+
+    public var tokensPerHour: Double {
+        totals.tokensPerHour(over: elapsedSeconds)
+    }
+
+    public var tokensPerMinute: Double {
+        totals.tokensPerMinute(over: elapsedSeconds)
+    }
 
     public init(
         totals: TokenTotals = .zero,
@@ -286,6 +356,7 @@ public struct TokenUsageReport: Equatable, Sendable {
         bySource: [TokenSource: TokenTotals] = [:],
         daily: [DailyTokenBucket] = [],
         trendGranularity: TrendGranularity = .daily,
+        elapsedSeconds: TimeInterval = 3600,
         availableModels: [String] = [],
         availableModelsBySource: [TokenSource: [String]] = [:]
     ) {
@@ -294,6 +365,7 @@ public struct TokenUsageReport: Equatable, Sendable {
         self.bySource = bySource
         self.daily = daily
         self.trendGranularity = trendGranularity
+        self.elapsedSeconds = max(60, elapsedSeconds)
         self.availableModels = availableModels
         self.availableModelsBySource = availableModelsBySource
     }
@@ -363,5 +435,40 @@ public enum TokenFormatter {
             return String(format: "%.1f%%", pct)
         }
         return "\(Int(pct.rounded()))%"
+    }
+
+    public static func formatRate(_ countPerUnit: Double, unit: String) -> String {
+        let clamped = max(0, countPerUnit)
+        if clamped == 0 {
+            return "0/\(unit)"
+        }
+        if clamped >= 1_000_000_000 {
+            return String(format: "%.2fB/%@", clamped / 1_000_000_000.0, unit)
+        } else if clamped >= 1_000_000 {
+            let v = clamped / 1_000_000.0
+            return v >= 100 ? String(format: "%.0fM/%@", v, unit) : String(format: "%.2fM/%@", v, unit)
+        } else if clamped >= 1_000 {
+            let v = clamped / 1_000.0
+            return v >= 100 ? String(format: "%.0fK/%@", v, unit) : String(format: "%.1fK/%@", v, unit)
+        } else if clamped >= 10 {
+            return String(format: "%.0f/%@", clamped, unit)
+        }
+        return String(format: "%.1f/%@", clamped, unit)
+    }
+
+    public static func formatTokensPerSecond(_ tps: Double) -> String {
+        let clamped = max(0, tps)
+        if clamped >= 100 {
+            return String(format: "%.0f tok/s", clamped)
+        }
+        return String(format: "%.1f tok/s", clamped)
+    }
+
+    public static func formatLatencyMs(_ ms: Double) -> String {
+        let clamped = max(0, ms)
+        if clamped < 1000 {
+            return String(format: "%.0fms", clamped)
+        }
+        return String(format: "%.1fs", clamped / 1000.0)
     }
 }

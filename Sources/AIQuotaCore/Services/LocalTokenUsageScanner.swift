@@ -10,7 +10,7 @@ private struct TokenUsageDiskCache: Codable {
     var version: Int
     var entries: [String: CachedTokenFileEntry]
 
-    static let currentVersion = 1
+    static let currentVersion = 2
 
     static func empty() -> TokenUsageDiskCache {
         TokenUsageDiskCache(version: currentVersion, entries: [:])
@@ -72,7 +72,12 @@ public enum LocalTokenUsageScanner {
 
         for item in agyFiles {
             process(path: item.path) { data in
-                LocalTokenUsageParser.parseAntigravityTranscript(data: data, conversationId: item.conversationId)
+                let timings = item.conversationDBPath.map { AntigravityTimingReader.readStepTimings(dbPath: $0) } ?? [:]
+                return LocalTokenUsageParser.parseAntigravityTranscript(
+                    data: data,
+                    conversationId: item.conversationId,
+                    stepTimings: timings
+                )
             }
         }
 
@@ -132,27 +137,33 @@ public enum LocalTokenUsageScanner {
     private struct AntigravityTranscriptFile {
         let path: String
         let conversationId: String
+        let conversationDBPath: String?
     }
 
     private static func findAntigravityTranscriptFiles(homeDirectory: String, fileManager: FileManager) -> [AntigravityTranscriptFile] {
         let bases = [
-            (".gemini/antigravity/brain", "app"),
-            (".gemini/antigravity-insiders/brain", "insiders"),
-            (".gemini/antigravity-cli/brain", "cli")
+            (".gemini/antigravity", "app"),
+            (".gemini/antigravity-insiders", "insiders"),
+            (".gemini/antigravity-cli", "cli")
         ]
 
         var results: [AntigravityTranscriptFile] = []
-        for (relPath, tag) in bases {
-            let brainPath = (homeDirectory as NSString).appendingPathComponent(relPath)
+        for (relRoot, tag) in bases {
+            let rootPath = (homeDirectory as NSString).appendingPathComponent(relRoot)
+            let brainPath = (rootPath as NSString).appendingPathComponent("brain")
+            let conversationsPath = (rootPath as NSString).appendingPathComponent("conversations")
             guard let children = try? fileManager.contentsOfDirectory(atPath: brainPath) else { continue }
             for convName in children.sorted() where !convName.hasPrefix(".") {
                 let transcriptPath = (brainPath as NSString)
                     .appendingPathComponent(convName)
                     .appending("/.system_generated/logs/transcript_full.jsonl")
                 if fileManager.fileExists(atPath: transcriptPath) {
+                    let dbCandidate = (conversationsPath as NSString).appendingPathComponent("\(convName).db")
+                    let dbPath = fileManager.fileExists(atPath: dbCandidate) ? dbCandidate : nil
                     results.append(AntigravityTranscriptFile(
                         path: transcriptPath,
-                        conversationId: "\(tag):\(convName)"
+                        conversationId: "\(tag):\(convName)",
+                        conversationDBPath: dbPath
                     ))
                 }
             }
