@@ -14,6 +14,9 @@ struct AIQuotaBarMain {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private static let statusItemAutosaveName: NSStatusItem.AutosaveName = "Item-0"
+    private static let defaultPreferredPosition: Double = 380.0
+
     private let controller = AppController()
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
@@ -25,6 +28,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusItem()
         setupPopover()
         observeMenuBarUpdates()
+        controller.statusItemInfoProvider = { [weak self] in
+            self?.statusItemInfo() ?? [:]
+        }
         controller.start()
     }
 
@@ -34,7 +40,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupStatusItem() {
+        UserDefaults.standard.register(defaults: [
+            "NSStatusItem Preferred Position \(Self.statusItemAutosaveName)": Self.defaultPreferredPosition
+        ])
+
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.autosaveName = Self.statusItemAutosaveName
+        item.behavior = []
+        item.isVisible = true
         if let button = item.button {
             button.image = NSImage(systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: "AI Quota Bar")
             button.imagePosition = .imageLeading
@@ -87,6 +100,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
+    }
+
+    private func statusItemInfo() -> [String: Any] {
+        guard let item = statusItem else { return [:] }
+        var info: [String: Any] = [
+            "visible": item.isVisible,
+            "autosaveName": item.autosaveName ?? Self.statusItemAutosaveName
+        ]
+        if let preferred = UserDefaults.standard.object(forKey: "NSStatusItem Preferred Position \(Self.statusItemAutosaveName)") as? Double {
+            info["preferredPosition"] = preferred
+        }
+        if let window = item.button?.window {
+            let frame = window.frame
+            info["x"] = Double(frame.origin.x)
+            info["y"] = Double(frame.origin.y)
+            info["width"] = Double(frame.size.width)
+            info["height"] = Double(frame.size.height)
+            info["screenWidth"] = Double(window.screen?.frame.width ?? NSScreen.main?.frame.width ?? 0)
+        } else {
+            info["screenWidth"] = Double(NSScreen.main?.frame.width ?? 0)
+        }
+        return info
     }
 
     private func updateStatusTitle(button: NSStatusBarButton) {

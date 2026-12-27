@@ -28,6 +28,8 @@ final class AppController: ObservableObject {
     let quotaService: QuotaService
     let webSessionManager: WebSessionManager
 
+    var statusItemInfoProvider: (() -> [String: Any])?
+
     private var syncServer: LocalSyncServer?
     private var pendingChromeProviders: Set<ProviderType> = []
     private var refreshTimer: Timer?
@@ -68,6 +70,9 @@ final class AppController: ObservableObject {
                     let drained = self.pendingChromeProviders.map(\.rawValue)
                     self.pendingChromeProviders.removeAll()
                     return drained
+                },
+                onHealthInfo: { [weak self] in
+                    self?.statusItemInfoProvider?() ?? [:]
                 }
             )
             server.start()

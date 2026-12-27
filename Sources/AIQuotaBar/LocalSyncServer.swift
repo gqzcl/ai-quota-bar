@@ -7,15 +7,22 @@ final class LocalSyncServer {
 
     typealias SyncHandler = @MainActor (_ provider: ProviderType, _ payloadData: Data) -> (ok: Bool, metricsCount: Int, message: String)
     typealias PollPendingHandler = @MainActor () -> [String]
+    typealias HealthInfoHandler = @MainActor () -> [String: Any]
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.local.aiquotabar.syncserver")
     private let onSync: SyncHandler
     private let onPollPending: PollPendingHandler
+    private let onHealthInfo: HealthInfoHandler
 
-    init(onSync: @escaping SyncHandler, onPollPending: @escaping PollPendingHandler = { [] }) {
+    init(
+        onSync: @escaping SyncHandler,
+        onPollPending: @escaping PollPendingHandler = { [] },
+        onHealthInfo: @escaping HealthInfoHandler = { [:] }
+    ) {
         self.onSync = onSync
         self.onPollPending = onPollPending
+        self.onHealthInfo = onHealthInfo
     }
 
     func start() {
@@ -119,8 +126,21 @@ final class LocalSyncServer {
         }
 
         if method == "GET" && path == "/health" {
-            let resp = #"{"ok":true,"app":"AI Quota Bar","port":\#(Self.port)}"#
-            sendResponse(connection: connection, status: "200 OK", body: resp)
+            Task { @MainActor in
+                let statusInfo = self.onHealthInfo()
+                var respObj: [String: Any] = [
+                    "ok": true,
+                    "app": "AI Quota Bar",
+                    "port": Self.port
+                ]
+                if !statusInfo.isEmpty {
+                    respObj["statusItem"] = statusInfo
+                }
+                let fallback = #"{"ok":true,"app":"AI Quota Bar","port":\#(Self.port)}"#
+                let respData = (try? JSONSerialization.data(withJSONObject: respObj)) ?? Data(fallback.utf8)
+                let respStr = String(data: respData, encoding: .utf8) ?? fallback
+                self.sendResponse(connection: connection, status: "200 OK", body: respStr)
+            }
             return
         }
 
