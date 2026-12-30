@@ -12,6 +12,8 @@ public final class AppStorage {
     public var secretsURL: URL { baseDirectory.appendingPathComponent("secrets.json") }
     public var tokenCacheURL: URL { baseDirectory.appendingPathComponent("token_usage_cache.json") }
     public var modelPricingCacheURL: URL { baseDirectory.appendingPathComponent("model_pricing_cache.json") }
+    public var remoteHostsURL: URL { baseDirectory.appendingPathComponent("remote_hosts.json") }
+    public var remoteTokenCacheURL: URL { baseDirectory.appendingPathComponent("remote_token_cache.json") }
 
     public init(baseDirectory: URL? = nil) {
         if let dir = baseDirectory {
@@ -71,6 +73,23 @@ public final class AppStorage {
         ensureDirectoryExists()
         let data = try encoder.encode(settings)
         try data.write(to: settingsURL, options: .atomic)
+    }
+
+    // MARK: - Remote Hosts
+
+    public func loadRemoteHosts() -> [RemoteHostConfig] {
+        guard fileManager.fileExists(atPath: remoteHostsURL.path),
+              let data = try? Data(contentsOf: remoteHostsURL),
+              let hosts = try? decoder.decode([RemoteHostConfig].self, from: data) else {
+            return []
+        }
+        return hosts
+    }
+
+    public func saveRemoteHosts(_ hosts: [RemoteHostConfig]) throws {
+        ensureDirectoryExists()
+        let data = try encoder.encode(hosts)
+        try data.write(to: remoteHostsURL, options: .atomic)
     }
 
     // MARK: - Snapshots Cache

@@ -57,6 +57,8 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>用于通过 SSH 只读同步局域网内其他设备的 Codex 与 Antigravity Token 消耗统计。</string>
 </dict>
 </plist>
 EOF

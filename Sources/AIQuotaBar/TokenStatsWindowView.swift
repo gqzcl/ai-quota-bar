@@ -43,7 +43,12 @@ struct TokenStatsWindowView: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    TokenFilterPanel(controller: controller, availableModels: report.availableModels, compact: false)
+                    TokenFilterPanel(
+                        controller: controller,
+                        availableModels: report.availableModels,
+                        availableHosts: report.availableHosts,
+                        compact: false
+                    )
                     TokenSummaryGrid(totals: report.totals, elapsedSeconds: report.elapsedSeconds, compact: false)
                     DailyTrendChartCard(
                         buckets: report.daily,
@@ -105,18 +110,33 @@ struct TokenStatsWindowView: View {
     }
 
     private var statusFooter: some View {
-        HStack(spacing: 12) {
-            Text("Codex 日志：\(controller.codexLogFileCount) 个文件")
+        HStack(spacing: 10) {
+            Text("本机 Codex：\(controller.codexLogFileCount) · AGY：\(controller.antigravityLogFileCount)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Text("·")
-                .foregroundStyle(.tertiary)
-            Text("Antigravity 日志：\(controller.antigravityLogFileCount) 个文件")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            ForEach(controller.remoteHosts.filter(\.isEnabled)) { host in
+                let st = controller.remoteHostStatuses[host.id]
+                Text("·")
+                    .foregroundStyle(.tertiary)
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill((st?.isOnline ?? false) ? Color.green : (st?.lastSyncedAt != nil ? Color.orange : Color.secondary))
+                        .frame(width: 6, height: 6)
+                    Text((st?.isOnline ?? false)
+                         ? "\(host.name) 在线"
+                         : (st?.lastSyncedAt != nil ? "\(host.name) 离线(缓存)" : "\(host.name) 待同步"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
             Spacer()
+            Button("管理远端主机…") {
+                controller.openManagerWindow(initialTab: .remoteHosts)
+            }
+            .buttonStyle(.link)
+            .font(.caption)
             if let last = controller.lastTokenScanDate {
-                Text("上次扫描：\(QuotaFormatter.formatRelativeTime(last))")
+                Text("· 上次扫描：\(QuotaFormatter.formatRelativeTime(last))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -138,7 +158,12 @@ struct PopoverTokenStatsView: View {
         let colorMap = ModelColorPalette.colorMap(for: report.byModel)
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                TokenFilterPanel(controller: controller, availableModels: report.availableModels, compact: true)
+                TokenFilterPanel(
+                    controller: controller,
+                    availableModels: report.availableModels,
+                    availableHosts: report.availableHosts,
+                    compact: true
+                )
                 TokenSummaryGrid(totals: report.totals, elapsedSeconds: report.elapsedSeconds, compact: true)
                 ModelBreakdownCard(
                     items: report.byModel,
@@ -173,6 +198,7 @@ struct PopoverTokenStatsView: View {
 private struct TokenFilterPanel: View {
     @ObservedObject var controller: AppController
     let availableModels: [String]
+    let availableHosts: [TokenHostOption]
     let compact: Bool
 
     private var selectedSourceTag: String {
@@ -271,6 +297,32 @@ private struct TokenFilterPanel: View {
                 }
             }
 
+            // Host / device filter pills (shown when multiple devices exist or remote host is enabled)
+            if availableHosts.count > 1 || controller.remoteHosts.contains(where: \.isEnabled) {
+                HStack(spacing: 6) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            modelPill(title: "全部设备", isSelected: controller.tokenFilter.selectedHosts.isEmpty) {
+                                controller.tokenFilter.selectedHosts.removeAll()
+                            }
+                            ForEach(availableHosts) { host in
+                                let selected = controller.tokenFilter.selectedHosts.contains(host.id)
+                                modelPill(title: host.name, isSelected: selected) {
+                                    if selected {
+                                        controller.tokenFilter.selectedHosts.remove(host.id)
+                                    } else {
+                                        controller.tokenFilter.selectedHosts.insert(host.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Quick recent hours controls
             if controller.tokenFilter.preset == .recentHours {
                 VStack(alignment: .leading, spacing: 6) {
@@ -357,9 +409,10 @@ private struct TokenFilterPanel: View {
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        if controller.tokenFilter.hasModelFilter || !controller.tokenFilter.sources.isEmpty {
+                        if controller.tokenFilter.hasModelFilter || !controller.tokenFilter.sources.isEmpty || !controller.tokenFilter.selectedHosts.isEmpty {
                             Button("重置筛选") {
                                 controller.tokenFilter.sources = []
+                                controller.tokenFilter.selectedHosts = []
                                 controller.tokenFilter.selectedModels = []
                                 controller.tokenFilter.customModelQuery = ""
                             }

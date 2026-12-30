@@ -59,6 +59,7 @@ open "dist/AI Quota Bar.app"
 ## 提示
 
 - **本地 Token 消耗统计（只读、零侵入）**：自动增量扫描 Codex（`~/.codex/sessions/**/*.jsonl`）与 Google Antigravity（`~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript_full.jsonl` 及只读读取 `conversations/*.db` 步耗时元数据），在额度卡片底部展示「今日 / 7 天 / 本月」摘要，并在弹窗「Token」标签页与独立统计窗口中支持 **快捷查询最近几小时（1~168h）**、**精确到小时级的自定义时间范围**、**多选模型 / 自定义模型关键字筛选**、**按模型颜色分层堆叠的小时 / 日消耗趋势图**、**Token 消耗速率（tok/h、tok/m）与 Codex / AGY 实测输出生成速率（tok/s、首字耗时 TTFT）**，以及 **按模型缓存命中率与折合官方 API 费用 / 缓存节省估算**（内置最新价目表并自动按 24 小时节流缓存 `models.dev` 价格）。
+- **远端主机多设备 Token 汇总（SSH 免密、零部署）**：在「管理订阅与设置 → 远端主机」中添加局域网或 Tailscale 上的 Linux/macOS 主机后，后台通过 SSH 执行内置无依赖只读 Python 脚本，增量解析远端 Codex 与 AGY 日志并仅回传精简统计 JSON（不含对话正文）。结果缓存在本机 `remote_token_cache.json`，主机离线时自动沿用缓存；在 Token 统计窗口和弹窗顶部支持按 **设备筛选（全部设备 / 本机 / 远端主机）**。macOS 首次从菜单栏 App 访问局域网主机时，需在「系统设置 → 隐私与安全性 → 本地网络」中允许 `AI Quota Bar`。
 - 左键点击顶部菜单栏仪表盘图标展开额度卡片，右键可快捷刷新、打开 Token 统计窗口、打开设置或退出。
 - 在「管理订阅与设置」窗口中，可将某个核心账号「固定到菜单栏」以实时显示数字，并自定义自动刷新间隔（1~60 分钟）。
 - 菜单栏图标已配置稳定的 `autosaveName` 与默认右侧位置偏好（在 macOS 上可通过按住 `⌘` 拖动随时调整并记住位置，避免被左侧折叠箭头 `«` 隐藏）。

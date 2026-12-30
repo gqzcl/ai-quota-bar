@@ -616,6 +616,172 @@ struct TokenUsageTests {
         #expect(TokenFormatter.formatUSD(0.0042) == "$0.0042")
     }
 
+    // MARK: - Remote SSH Host Sync & Filtering
+
+    @Test("AppStorage saves and loads remote host configurations")
+    func remoteHostStorageCRUD() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("ai-quota-hosts-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let storage = AppStorage(baseDirectory: tmpDir)
+        #expect(storage.loadRemoteHosts().isEmpty)
+
+        let fixedDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let h1 = RemoteHostConfig(name: "MiniPC", sshTarget: "user@example-lan", port: 2222, isEnabled: true, createdAt: fixedDate)
+        let h2 = RemoteHostConfig(name: "DevBox", sshTarget: "dev-box", port: 22, isEnabled: false, createdAt: fixedDate)
+        try storage.saveRemoteHosts([h1, h2])
+
+        let loaded = storage.loadRemoteHosts()
+        #expect(loaded == [h1, h2])
+    }
+
+    @Test("RemoteTokenUsageScanner Python extractor matches Swift parser and supports incremental manifest")
+    func remoteExtractorPythonScriptAndResponseMerge() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("ai-quota-remote-py-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let codexDir = tmpRoot.appendingPathComponent(".codex/sessions/2026/12/30", isDirectory: true)
+        let agyLogsDir = tmpRoot.appendingPathComponent(".gemini/antigravity/brain/conv-r/.system_generated/logs", isDirectory: true)
+        let agyConvsDir = tmpRoot.appendingPathComponent(".gemini/antigravity/conversations", isDirectory: true)
+        try fm.createDirectory(at: codexDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: agyLogsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: agyConvsDir, withIntermediateDirectories: true)
+
+        let codexFile = codexDir.appendingPathComponent("rollout-r.jsonl")
+        let codexJSONL = """
+        {"timestamp":"2026-12-30T10:00:00.000Z","type":"session_meta","payload":{"id":"rs1"}}
+        {"timestamp":"2026-12-30T10:00:00.000Z","type":"turn_context","payload":{"turn_id":"t1","model":"gpt-6.3-astra"}}
+        {"timestamp":"2026-12-30T10:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}
+        {"timestamp":"2026-12-30T10:00:05.000Z","type":"token_usage_record","payload":{"session_id":"rs1","turn_id":"t1","response_id":"rr1","model":"gpt-6.3-astra","usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":100,"output_tokens":200,"reasoning_output_tokens":50},"thread_token_usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":100,"output_tokens":200,"reasoning_output_tokens":50}}}
+        {"timestamp":"2026-12-30T10:00:05.500Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":100,"output_tokens":200,"reasoning_output_tokens":50},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":100,"output_tokens":200,"reasoning_output_tokens":50}}}}
+        {"timestamp":"2026-12-30T10:00:05.600Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","duration_ms":4100,"time_to_first_token_ms":900}}
+        """
+        try codexJSONL.write(to: codexFile, atomically: true, encoding: .utf8)
+
+        let agyFile = agyLogsDir.appendingPathComponent("transcript_full.jsonl")
+        let agyJSONL = """
+        {"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-30T11:00:00Z","model":"gemini-4-neon-high","input_tokens":800,"cache_read_tokens":200,"output_tokens":150}
+        """
+        try agyJSONL.write(to: agyFile, atomically: true, encoding: .utf8)
+
+        let dbPath = agyConvsDir.appendingPathComponent("conv-r.db").path
+        var pb: [UInt8] = []
+        pb.append(contentsOf: encodeTimestampField(fieldNumber: 1, seconds: 1_800_000_000, nanos: 0))
+        pb.append(contentsOf: encodeTimestampField(fieldNumber: 6, seconds: 1_800_000_001, nanos: 500_000_000))
+        pb.append(contentsOf: encodeTimestampField(fieldNumber: 7, seconds: 1_800_000_004, nanos: 0))
+        var db: OpaquePointer?
+        #expect(sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+        #expect(sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);", nil, nil, nil) == SQLITE_OK)
+        var stmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(db, "INSERT INTO steps (idx, metadata) VALUES (3, ?)", -1, &stmt, nil) == SQLITE_OK)
+        pb.withUnsafeBytes { raw in
+            _ = sqlite3_bind_blob(stmt, 1, raw.baseAddress, Int32(pb.count), nil)
+        }
+        #expect(sqlite3_step(stmt) == SQLITE_DONE)
+        sqlite3_finalize(stmt)
+        sqlite3_close(db)
+
+        func runPython(_ script: String) throws -> Data {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            p.arguments = ["-"]
+            let inPipe = Pipe()
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            p.standardInput = inPipe
+            p.standardOutput = outPipe
+            p.standardError = errPipe
+            try p.run()
+            try inPipe.fileHandleForWriting.write(contentsOf: Data(script.utf8))
+            try inPipe.fileHandleForWriting.close()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            if p.terminationStatus != 0 {
+                Issue.record("python3 failed: \(String(data: errData, encoding: .utf8) ?? "")")
+            }
+            #expect(p.terminationStatus == 0)
+            return outData
+        }
+
+        let host = RemoteHostConfig(name: "MiniPC", sshTarget: "user@example-lan")
+        let script1 = RemoteTokenUsageScanner.buildRemoteExtractorScript(
+            manifestJSON: "{}",
+            homeDirectoryOverride: tmpRoot.path
+        )
+        let out1 = try runPython(script1)
+        let parsed1 = RemoteTokenUsageScanner.parseRemoteSyncResponse(data: out1, host: host, previousEntries: [:])
+        #expect(parsed1 != nil)
+        #expect(parsed1?.codexFiles == 1)
+        #expect(parsed1?.agyFiles == 1)
+        #expect(parsed1?.events.count == 2)
+
+        let codexEv = parsed1?.events.first { $0.source == .codex }
+        #expect(codexEv?.inputTokens == 300)
+        #expect(codexEv?.cacheReadTokens == 600)
+        #expect(codexEv?.cacheWriteTokens == 100)
+        #expect(codexEv?.outputTokens == 200)
+        #expect(codexEv?.durationMs == 4100)
+        #expect(codexEv?.ttftMs == 900)
+        #expect(codexEv?.hostId == host.hostKey)
+        #expect(codexEv?.hostName == "MiniPC")
+
+        let agyEv = parsed1?.events.first { $0.source == .antigravity }
+        #expect(agyEv?.model == "gemini-4-neon")
+        #expect(agyEv?.effort == "high")
+        #expect(agyEv?.durationMs == 4000)
+        #expect(agyEv?.ttftMs == 1500)
+
+        // Second run with manifest should hit unchanged
+        var manifest: [String: [Any]] = [:]
+        for (path, entry) in parsed1!.entries {
+            manifest[path] = [entry.fileSize, entry.modifiedAtEpoch]
+        }
+        let manifestStr = String(data: try JSONSerialization.data(withJSONObject: manifest), encoding: .utf8)!
+        let script2 = RemoteTokenUsageScanner.buildRemoteExtractorScript(
+            manifestJSON: manifestStr,
+            homeDirectoryOverride: tmpRoot.path
+        )
+        let out2 = try runPython(script2)
+        let root2 = try JSONSerialization.jsonObject(with: out2) as? [String: Any]
+        #expect((root2?["unchanged"] as? [String])?.count == 2)
+        #expect((root2?["updated"] as? [String: Any])?.isEmpty == true)
+
+        let parsed2 = RemoteTokenUsageScanner.parseRemoteSyncResponse(data: out2, host: host, previousEntries: parsed1!.entries)
+        #expect(parsed2?.events.count == 2)
+    }
+
+    @Test("TokenUsageAggregator filters by host and exposes sorted availableHosts and byHost totals")
+    func aggregatorHostFiltering() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let now = makeDate(2026, 12, 31, 10, 0, calendar: cal)
+
+        let events = [
+            TokenUsageEvent(id: "l1", source: .codex, timestamp: makeDate(2026, 12, 31, 8, 0, calendar: cal), model: "gpt-6.3-astra", inputTokens: 100, outputTokens: 50),
+            TokenUsageEvent(id: "r1", source: .antigravity, timestamp: makeDate(2026, 12, 31, 9, 0, calendar: cal), model: "gemini-4-neon", inputTokens: 400, outputTokens: 100, hostId: "remote:mini", hostName: "小主机")
+        ]
+
+        let allReport = TokenUsageAggregator.buildReport(
+            events: events,
+            filter: TokenUsageFilter(preset: .today, now: now, calendar: cal),
+            now: now,
+            calendar: cal
+        )
+        #expect(allReport.totals.totalTokens == 650)
+        #expect(allReport.availableHosts.map(\.id) == [TokenHostIdentity.localId, "remote:mini"])
+        #expect(allReport.byHost[TokenHostIdentity.localId]?.totalTokens == 150)
+        #expect(allReport.byHost["remote:mini"]?.totalTokens == 500)
+
+        var remoteOnly = TokenUsageFilter(preset: .today, now: now, calendar: cal)
+        remoteOnly.selectedHosts = ["remote:mini"]
+        let remoteReport = TokenUsageAggregator.buildReport(events: events, filter: remoteOnly, now: now, calendar: cal)
+        #expect(remoteReport.totals.totalTokens == 500)
+        #expect(remoteReport.availableHosts.count == 2)
+    }
+
     // MARK: - Incremental Disk Cache Scanner
 
     @Test("LocalTokenUsageScanner scans, caches, invalidates on edit, and prunes deleted files")

@@ -28,6 +28,76 @@ public enum TokenSource: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum TokenHostIdentity {
+    public static let localId = "local"
+    public static let localDisplayName = "本机"
+}
+
+public struct RemoteHostConfig: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var sshTarget: String
+    public var port: Int
+    public var isEnabled: Bool
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        sshTarget: String,
+        port: Int = 22,
+        isEnabled: Bool = true,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.sshTarget = sshTarget
+        self.port = (1...65535).contains(port) ? port : 22
+        self.isEnabled = isEnabled
+        self.createdAt = createdAt
+    }
+
+    public var hostKey: String { "remote:\(id.uuidString)" }
+}
+
+public struct RemoteHostSyncStatus: Equatable, Sendable {
+    public var hostId: UUID
+    public var isOnline: Bool
+    public var lastSyncedAt: Date?
+    public var codexFileCount: Int
+    public var antigravityFileCount: Int
+    public var eventCount: Int
+    public var errorMessage: String?
+
+    public init(
+        hostId: UUID,
+        isOnline: Bool,
+        lastSyncedAt: Date? = nil,
+        codexFileCount: Int = 0,
+        antigravityFileCount: Int = 0,
+        eventCount: Int = 0,
+        errorMessage: String? = nil
+    ) {
+        self.hostId = hostId
+        self.isOnline = isOnline
+        self.lastSyncedAt = lastSyncedAt
+        self.codexFileCount = codexFileCount
+        self.antigravityFileCount = antigravityFileCount
+        self.eventCount = eventCount
+        self.errorMessage = errorMessage
+    }
+}
+
+public struct TokenHostOption: Identifiable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
 public struct TokenUsageEvent: Codable, Equatable, Sendable {
     public var id: String
     public var source: TokenSource
@@ -41,6 +111,8 @@ public struct TokenUsageEvent: Codable, Equatable, Sendable {
     public var reasoningTokens: Int
     public var durationMs: Int?
     public var ttftMs: Int?
+    public var hostId: String?
+    public var hostName: String?
 
     public init(
         id: String,
@@ -54,7 +126,9 @@ public struct TokenUsageEvent: Codable, Equatable, Sendable {
         outputTokens: Int,
         reasoningTokens: Int = 0,
         durationMs: Int? = nil,
-        ttftMs: Int? = nil
+        ttftMs: Int? = nil,
+        hostId: String? = nil,
+        hostName: String? = nil
     ) {
         self.id = id
         self.source = source
@@ -68,6 +142,22 @@ public struct TokenUsageEvent: Codable, Equatable, Sendable {
         self.reasoningTokens = max(0, reasoningTokens)
         self.durationMs = durationMs.flatMap { $0 > 0 ? $0 : nil }
         self.ttftMs = ttftMs.flatMap { $0 >= 0 ? $0 : nil }
+        self.hostId = hostId
+        self.hostName = hostName
+    }
+
+    public var effectiveHostId: String {
+        if let h = hostId?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty {
+            return h
+        }
+        return TokenHostIdentity.localId
+    }
+
+    public var effectiveHostName: String {
+        if let n = hostName?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
+            return n
+        }
+        return TokenHostIdentity.localDisplayName
     }
 
     public var totalTokens: Int {
@@ -110,6 +200,7 @@ public struct TokenUsageFilter: Equatable, Sendable {
     public var customStartDate: Date
     public var customEndDate: Date
     public var sources: Set<TokenSource>
+    public var selectedHosts: Set<String>
     public var selectedModels: Set<String>
     public var customModelQuery: String
 
@@ -119,6 +210,7 @@ public struct TokenUsageFilter: Equatable, Sendable {
         customStartDate: Date? = nil,
         customEndDate: Date? = nil,
         sources: Set<TokenSource> = [],
+        selectedHosts: Set<String> = [],
         selectedModels: Set<String> = [],
         customModelQuery: String = "",
         now: Date = Date(),
@@ -131,6 +223,7 @@ public struct TokenUsageFilter: Equatable, Sendable {
         self.customStartDate = customStartDate ?? todayStart
         self.customEndDate = customEndDate ?? currentHour
         self.sources = sources
+        self.selectedHosts = selectedHosts
         self.selectedModels = selectedModels
         self.customModelQuery = customModelQuery
     }
@@ -199,6 +292,10 @@ public struct TokenUsageFilter: Equatable, Sendable {
 
     public func matchesSource(_ source: TokenSource) -> Bool {
         sources.isEmpty || sources.contains(source)
+    }
+
+    public func matchesHost(_ hostId: String) -> Bool {
+        selectedHosts.isEmpty || selectedHosts.contains(hostId)
     }
 }
 
@@ -355,11 +452,13 @@ public struct TokenUsageReport: Equatable, Sendable {
     public var totals: TokenTotals
     public var byModel: [ModelTokenBreakdown]
     public var bySource: [TokenSource: TokenTotals]
+    public var byHost: [String: TokenTotals]
     public var daily: [DailyTokenBucket]
     public var trendGranularity: TrendGranularity
     public var elapsedSeconds: TimeInterval
     public var availableModels: [String]
     public var availableModelsBySource: [TokenSource: [String]]
+    public var availableHosts: [TokenHostOption]
 
     public var tokensPerHour: Double {
         totals.tokensPerHour(over: elapsedSeconds)
@@ -373,20 +472,24 @@ public struct TokenUsageReport: Equatable, Sendable {
         totals: TokenTotals = .zero,
         byModel: [ModelTokenBreakdown] = [],
         bySource: [TokenSource: TokenTotals] = [:],
+        byHost: [String: TokenTotals] = [:],
         daily: [DailyTokenBucket] = [],
         trendGranularity: TrendGranularity = .daily,
         elapsedSeconds: TimeInterval = 3600,
         availableModels: [String] = [],
-        availableModelsBySource: [TokenSource: [String]] = [:]
+        availableModelsBySource: [TokenSource: [String]] = [:],
+        availableHosts: [TokenHostOption] = []
     ) {
         self.totals = totals
         self.byModel = byModel
         self.bySource = bySource
+        self.byHost = byHost
         self.daily = daily
         self.trendGranularity = trendGranularity
         self.elapsedSeconds = max(60, elapsedSeconds)
         self.availableModels = availableModels
         self.availableModelsBySource = availableModelsBySource
+        self.availableHosts = availableHosts
     }
 }
 

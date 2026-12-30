@@ -1,10 +1,12 @@
 import AppKit
+import Darwin
 import SwiftUI
 import AIQuotaCore
 
 @main
 struct AIQuotaBarMain {
     static func main() {
+        signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -120,6 +122,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             info["screenWidth"] = Double(window.screen?.frame.width ?? NSScreen.main?.frame.width ?? 0)
         } else {
             info["screenWidth"] = Double(NSScreen.main?.frame.width ?? 0)
+        }
+        if !controller.remoteHosts.isEmpty {
+            let remoteSummary: [[String: Any]] = controller.remoteHosts.map { host in
+                let st = controller.remoteHostStatuses[host.id]
+                var item: [String: Any] = [
+                    "name": host.name,
+                    "enabled": host.isEnabled,
+                    "online": st?.isOnline ?? false,
+                    "codexFiles": st?.codexFileCount ?? 0,
+                    "agyFiles": st?.antigravityFileCount ?? 0,
+                    "events": st?.eventCount ?? 0
+                ]
+                if let err = st?.errorMessage { item["error"] = err }
+                return item
+            }
+            info["remoteHosts"] = remoteSummary
         }
         return info
     }

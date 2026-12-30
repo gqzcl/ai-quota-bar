@@ -9,10 +9,16 @@ final class AppController: ObservableObject {
         case tokens = "Token"
     }
 
+    enum ManagerTab: String, CaseIterable {
+        case accounts = "订阅账号"
+        case remoteHosts = "远端主机"
+    }
+
     @Published var accounts: [AccountConfig] = []
     @Published var snapshots: [UUID: QuotaSnapshot] = [:]
     @Published var settings: AppSettings = AppSettings()
     @Published var selectedPopoverTab: PopoverTab = .quota
+    @Published var managerSelectedTab: ManagerTab = .accounts
     @Published var isRefreshingAll: Bool = false
     @Published var refreshingAccountIds: Set<UUID> = []
     @Published var lastRefreshDate: Date?
@@ -23,6 +29,12 @@ final class AppController: ObservableObject {
     @Published var codexLogFileCount: Int = 0
     @Published var antigravityLogFileCount: Int = 0
     @Published var dynamicModelPrices: [String: ModelPrice] = [:]
+    @Published var remoteHosts: [RemoteHostConfig] = []
+    @Published var remoteHostStatuses: [UUID: RemoteHostSyncStatus] = [:]
+    @Published var isSyncingRemoteHosts: Bool = false
+
+    private var localTokenEvents: [TokenUsageEvent] = []
+    private var remoteTokenEvents: [TokenUsageEvent] = []
 
     let storage: AIQuotaCore.AppStorage
     let quotaService: QuotaService
@@ -46,6 +58,15 @@ final class AppController: ObservableObject {
         self.accounts = storage.loadAccounts()
         self.snapshots = storage.loadSnapshots()
         self.dynamicModelPrices = ModelPricingCatalog.loadCachedPrices(from: storage.modelPricingCacheURL).prices
+        self.remoteHosts = storage.loadRemoteHosts()
+
+        let cachedRemote = RemoteTokenUsageScanner.loadCachedEvents(
+            for: remoteHosts,
+            cacheURL: storage.remoteTokenCacheURL
+        )
+        self.remoteTokenEvents = cachedRemote.events
+        self.remoteHostStatuses = cachedRemote.statuses
+        self.tokenEvents = cachedRemote.events
 
         if accounts.isEmpty {
             let discovered = AIQuotaCore.AppStorage.discoverLocalCLIAccounts(existing: [])
@@ -189,20 +210,141 @@ final class AppController: ObservableObject {
         return TokenUsageAggregator.quickSummary(events: tokenEvents, source: source)
     }
 
+    private func rebuildMergedTokenEvents() {
+        tokenEvents = localTokenEvents + remoteTokenEvents
+    }
+
     func refreshTokenUsage() async {
         guard !isScanningTokens else { return }
         isScanningTokens = true
         defer { isScanningTokens = false }
 
         let cacheURL = storage.tokenCacheURL
-        let result = await Task.detached(priority: .utility) {
+        let hostsSnapshot = remoteHosts
+        let remoteCacheURL = storage.remoteTokenCacheURL
+
+        async let localTask: TokenUsageScanResult = Task.detached(priority: .utility) {
             LocalTokenUsageScanner.scan(cacheURL: cacheURL)
         }.value
 
-        tokenEvents = result.events
-        codexLogFileCount = result.codexFileCount
-        antigravityLogFileCount = result.antigravityFileCount
-        lastTokenScanDate = result.scannedAt
+        let shouldSyncRemote = hostsSnapshot.contains(where: \.isEnabled)
+        if shouldSyncRemote {
+            isSyncingRemoteHosts = true
+        }
+
+        async let remoteTask: (events: [TokenUsageEvent], statuses: [UUID: RemoteHostSyncStatus])? = shouldSyncRemote
+            ? await Task.detached(priority: .utility) {
+                await RemoteTokenUsageScanner.syncAll(hosts: hostsSnapshot, cacheURL: remoteCacheURL)
+            }.value
+            : nil
+
+        let localResult = await localTask
+        localTokenEvents = localResult.events
+        codexLogFileCount = localResult.codexFileCount
+        antigravityLogFileCount = localResult.antigravityFileCount
+        lastTokenScanDate = localResult.scannedAt
+        rebuildMergedTokenEvents()
+
+        if let remoteResult = await remoteTask {
+            remoteTokenEvents = remoteResult.events
+            remoteHostStatuses = remoteResult.statuses
+            rebuildMergedTokenEvents()
+        } else if !shouldSyncRemote {
+            remoteTokenEvents = []
+            remoteHostStatuses = [:]
+            rebuildMergedTokenEvents()
+        }
+        isSyncingRemoteHosts = false
+    }
+
+    // MARK: - Remote Host CRUD & Sync
+
+    func addRemoteHost(_ host: RemoteHostConfig) {
+        remoteHosts.append(host)
+        try? storage.saveRemoteHosts(remoteHosts)
+        if host.isEnabled {
+            Task { await syncRemoteHostsOnly() }
+        }
+    }
+
+    func updateRemoteHost(_ host: RemoteHostConfig) {
+        guard let idx = remoteHosts.firstIndex(where: { $0.id == host.id }) else { return }
+        remoteHosts[idx] = host
+        try? storage.saveRemoteHosts(remoteHosts)
+        if host.isEnabled {
+            Task { await syncRemoteHostsOnly() }
+        } else {
+            remoteHostStatuses.removeValue(forKey: host.id)
+            tokenFilter.selectedHosts.remove(host.hostKey)
+            let cached = RemoteTokenUsageScanner.loadCachedEvents(
+                for: remoteHosts,
+                cacheURL: storage.remoteTokenCacheURL
+            )
+            remoteTokenEvents = cached.events
+            remoteHostStatuses = cached.statuses
+            rebuildMergedTokenEvents()
+        }
+    }
+
+    func deleteRemoteHost(_ host: RemoteHostConfig) {
+        remoteHosts.removeAll { $0.id == host.id }
+        remoteHostStatuses.removeValue(forKey: host.id)
+        tokenFilter.selectedHosts.remove(host.hostKey)
+        try? storage.saveRemoteHosts(remoteHosts)
+        RemoteTokenUsageScanner.removeCachedHost(hostId: host.id, cacheURL: storage.remoteTokenCacheURL)
+        let cached = RemoteTokenUsageScanner.loadCachedEvents(
+            for: remoteHosts,
+            cacheURL: storage.remoteTokenCacheURL
+        )
+        remoteTokenEvents = cached.events
+        remoteHostStatuses = cached.statuses
+        rebuildMergedTokenEvents()
+    }
+
+    func toggleRemoteHostEnabled(_ host: RemoteHostConfig) {
+        guard let idx = remoteHosts.firstIndex(where: { $0.id == host.id }) else { return }
+        remoteHosts[idx].isEnabled.toggle()
+        try? storage.saveRemoteHosts(remoteHosts)
+        if remoteHosts[idx].isEnabled {
+            Task { await syncRemoteHostsOnly() }
+        } else {
+            tokenFilter.selectedHosts.remove(host.hostKey)
+            let cached = RemoteTokenUsageScanner.loadCachedEvents(
+                for: remoteHosts,
+                cacheURL: storage.remoteTokenCacheURL
+            )
+            remoteTokenEvents = cached.events
+            remoteHostStatuses = cached.statuses
+            rebuildMergedTokenEvents()
+        }
+    }
+
+    func syncRemoteHostsOnly() async {
+        guard !isSyncingRemoteHosts else { return }
+        let hostsSnapshot = remoteHosts
+        guard hostsSnapshot.contains(where: \.isEnabled) else {
+            remoteTokenEvents = []
+            remoteHostStatuses = [:]
+            rebuildMergedTokenEvents()
+            return
+        }
+        isSyncingRemoteHosts = true
+        defer { isSyncingRemoteHosts = false }
+
+        let remoteCacheURL = storage.remoteTokenCacheURL
+        let result = await Task.detached(priority: .utility) {
+            await RemoteTokenUsageScanner.syncAll(hosts: hostsSnapshot, cacheURL: remoteCacheURL)
+        }.value
+
+        remoteTokenEvents = result.events
+        remoteHostStatuses = result.statuses
+        rebuildMergedTokenEvents()
+    }
+
+    func testRemoteHost(_ host: RemoteHostConfig) async -> (ok: Bool, message: String) {
+        await Task.detached(priority: .utility) {
+            await RemoteTokenUsageScanner.testConnection(host: host)
+        }.value
     }
 
     func refreshAll() async {
@@ -468,7 +610,11 @@ final class AppController: ObservableObject {
 
     // MARK: - Windows
 
-    func openManagerWindow(openAddSheetImmediately: Bool = false) {
+    func openManagerWindow(openAddSheetImmediately: Bool = false, initialTab: ManagerTab? = nil) {
+        if let tab = initialTab {
+            managerSelectedTab = tab
+        }
+
         if let existing = managerWindow {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)

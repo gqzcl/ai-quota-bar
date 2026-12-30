@@ -8,18 +8,30 @@ public enum TokenUsageAggregator {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> TokenUsageReport {
-        // Compute available models from the full event list so users can always toggle back
+        // Compute available models and hosts from the full event list so users can always toggle back
         var allModelsSet = Set<String>()
         var modelsBySourceSet: [TokenSource: Set<String>] = [:]
+        var hostNamesById: [String: String] = [:]
         for event in events {
             allModelsSet.insert(event.model)
             modelsBySourceSet[event.source, default: []].insert(event.model)
+            let hid = event.effectiveHostId
+            if hostNamesById[hid] == nil || hid == TokenHostIdentity.localId {
+                hostNamesById[hid] = event.effectiveHostName
+            }
         }
         let availableModels = allModelsSet.sorted()
         var availableModelsBySource: [TokenSource: [String]] = [:]
         for (source, models) in modelsBySourceSet {
             availableModelsBySource[source] = models.sorted()
         }
+        let availableHosts: [TokenHostOption] = hostNamesById
+            .map { TokenHostOption(id: $0.key, name: $0.value) }
+            .sorted { lhs, rhs in
+                if lhs.id == TokenHostIdentity.localId { return true }
+                if rhs.id == TokenHostIdentity.localId { return false }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
 
         let (start, endExclusive) = filter.effectiveDateRange(now: now, calendar: calendar)
         let spanSeconds = endExclusive.timeIntervalSince(start)
@@ -27,6 +39,7 @@ public enum TokenUsageAggregator {
 
         var totals = TokenTotals.zero
         var bySource: [TokenSource: TokenTotals] = [:]
+        var byHost: [String: TokenTotals] = [:]
         var byModelMap: [String: ModelTokenBreakdown] = [:]
         var trendMap: [Date: TokenTotals] = [:]
         var trendModelMap: [Date: [String: BucketModelSegment]] = [:]
@@ -34,12 +47,14 @@ public enum TokenUsageAggregator {
         for event in events {
             guard event.timestamp >= start && event.timestamp < endExclusive else { continue }
             guard filter.matchesSource(event.source) else { continue }
+            guard filter.matchesHost(event.effectiveHostId) else { continue }
             guard filter.matchesModel(event.model) else { continue }
 
             let costInfo = ModelPricingCatalog.estimateCost(for: event, overrides: pricingOverrides)
 
             totals.add(event, costUSD: costInfo?.costUSD, savedUSD: costInfo?.savedUSD)
             bySource[event.source, default: .zero].add(event, costUSD: costInfo?.costUSD, savedUSD: costInfo?.savedUSD)
+            byHost[event.effectiveHostId, default: .zero].add(event, costUSD: costInfo?.costUSD, savedUSD: costInfo?.savedUSD)
 
             let modelKey = "\(event.source.rawValue):\(event.model)"
             if var existing = byModelMap[modelKey] {
@@ -146,11 +161,13 @@ public enum TokenUsageAggregator {
             totals: totals,
             byModel: byModel,
             bySource: bySource,
+            byHost: byHost,
             daily: daily,
             trendGranularity: granularity,
             elapsedSeconds: elapsedSeconds,
             availableModels: availableModels,
-            availableModelsBySource: availableModelsBySource
+            availableModelsBySource: availableModelsBySource,
+            availableHosts: availableHosts
         )
     }
 
